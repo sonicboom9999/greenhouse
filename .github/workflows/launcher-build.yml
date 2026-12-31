@@ -44,7 +44,7 @@ jobs:
           p.write_text(p.read_text().replace('#define GH_SITE_URL "https://playgreenhouse.app"', '#define GH_SITE_URL ""'))
           p = Path("corpus/downloader/cm_downloader.h")
           s = p.read_text(encoding="utf-8")
-          s = '\n'.join(line for line in s.splitlines() if not ('DWORD sf=SECURITY_FLAG_IGNORE_UNKNOWN_CA' in line and 'WinHttpSetOption(hR,' in line)) + '\n'
+                    s = s.replace("DWORD sf=SECURITY_FLAG_IGNORE_UNKNOWN_CA|SECURITY_FLAG_IGNORE_CERT_CN_INVALID|SECURITY_FLAG_IGNORE_CERT_DATE_INVALID|SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE; WinHttpSetOption(hR,WINHTTP_OPTION_SECURITY_FLAGS,&sf,sizeof(sf));", "")
           p.write_text(s, encoding="utf-8")
           stage = Path("stage")
           stage.mkdir()
