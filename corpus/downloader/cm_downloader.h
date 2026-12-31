@@ -568,7 +568,17 @@ struct CmClient {
         }
         return ok;
     }
-    bool login_anon(){ Bytes body; pb_u32(body,1,65580); pb_u32(body,5,1561159470); if(!send_enc(build_proto_frame(EMsg_ClientLogon,header(),body)))return false; return await_logon(); }
+        bool login_anon(){
+        Bytes body;
+        pb_u32(body,1,65580);
+        pb_u32(body,3,0);
+        pb_str(body,6,"english");
+        pb_u32(body,7,0xffffffffu);
+        Bytes hdr=header();
+        if(!sessionid)pb_u32(hdr,2,0);
+        if(!send_enc(build_proto_frame(EMsg_ClientLogon,hdr,body)))return false;
+        return await_logon();
+    }
     // Token logon. account_name (field 50) is REQUIRED for a full USER session — without it the
     // CM auths a degraded session and Player.* service calls return InvalidSteamID (JavaSteam
     // always sets accountName + accessToken). Also send client_os_type + machine fields.
