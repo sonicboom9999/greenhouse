@@ -1,0 +1,31 @@
+name: Build Greenhouse Steam addon
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-steam:
+    runs-on: windows-2022
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile Steam addon
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          git clone --depth 1 --branch v1.3.1 https://github.com/madler/zlib.git _zlib || exit /b 1
+          mkdir dist
+          clang-cl /std:c++20 /EHsc /MT /O2 /LD /I_zlib /Icorpus/downloader /Icorpus/downloader/vendor /Icorpus/vendor/qrcodegen corpus/addons/steam/steam_addon.cpp corpus/downloader/vendor/zstddeclib.c corpus/downloader/vendor/LzmaDec.c corpus/vendor/qrcodegen/qrcodegen.c _zlib/adler32.c _zlib/crc32.c _zlib/inflate.c _zlib/inftrees.c _zlib/inffast.c _zlib/zutil.c /Fe:dist/addon.dll /link kernel32.lib winhttp.lib ws2_32.lib bcrypt.lib || exit /b 1
+          copy LICENSE dist\LICENSE.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Greenhouse-Steam-Addon
+          path: dist/
