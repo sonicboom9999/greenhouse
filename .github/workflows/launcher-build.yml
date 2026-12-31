@@ -1,19 +1,15 @@
 name: Build signed Greenhouse fork
-
 on:
   workflow_dispatch:
   push:
     paths:
       - .github/workflows/launcher-build.yml
-
 permissions:
   contents: read
-
 jobs:
   launcher:
     runs-on: windows-2022
     timeout-minutes: 35
-
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,29 +29,39 @@ jobs:
               if p.suffix in (".cpp", ".h"):
                   s = p.read_text(encoding="utf-8")
                   t = s.replace(r"D:\\DevelopmentFiles", r"D:\\DevelopmentFiles\\gh_fork")
-                  if t != s: p.write_text(t, encoding="utf-8")
+                  if t != s:
+                      p.write_text(t, encoding="utf-8")
+
           p = Path("src/loader/guest_loader.cpp")
           s = p.read_text(encoding="utf-8")
           s = s.replace("Greenhouse.P0Spike_mgw46vk3ppz9w", "Greenhouse.Fork_bg3d88rep3svy")
           s = s.replace("CoreApplication::Run(App());", "CoreApplication::Run(winrt::make<App>().as<IFrameworkViewSource>());")
           s = s.replace('Diag("STAGE=entered_main");', r'CreateDirectoryW(L"D:\\DevelopmentFiles\\gh_fork",nullptr);' + '\n    Diag("STAGE=entered_main");')
           p.write_text(s, encoding="utf-8")
+
           p = Path("src/loader/gh_site.h")
           p.write_text(p.read_text().replace('#define GH_SITE_URL "https://playgreenhouse.app"', '#define GH_SITE_URL ""'))
+
           p = Path("corpus/downloader/cm_downloader.h")
           s = p.read_text(encoding="utf-8")
-                    s = s.replace("DWORD sf=SECURITY_FLAG_IGNORE_UNKNOWN_CA|SECURITY_FLAG_IGNORE_CERT_CN_INVALID|SECURITY_FLAG_IGNORE_CERT_DATE_INVALID|SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE; WinHttpSetOption(hR,WINHTTP_OPTION_SECURITY_FLAGS,&sf,sizeof(sf));", "")
+          tls_flags = "DWORD sf=SECURITY_FLAG_IGNORE_UNKNOWN_CA|SECURITY_FLAG_IGNORE_CERT_CN_INVALID|SECURITY_FLAG_IGNORE_CERT_DATE_INVALID|SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE; WinHttpSetOption(hR,WINHTTP_OPTION_SECURITY_FLAGS,&sf,sizeof(sf));"
+          assert s.count(tls_flags) == 2, "Unexpected downloader version"
+          s = s.replace(tls_flags, "")
           p.write_text(s, encoding="utf-8")
+
           stage = Path("stage")
           stage.mkdir()
           Path("dist").mkdir()
+
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
           manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.1').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
           (stage/"guest/web").mkdir(parents=True)
           shutil.copy("corpus/web/console.html", stage/"guest/web/console.html")
+
           for f in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
               shutil.copy(f, stage/f)
               shutil.copy(f, Path("dist")/f)
@@ -75,14 +81,24 @@ jobs:
           if (!$h) { throw "WDK header not found" }
           "GH_WDK=$($h.DirectoryName)" >> $env:GITHUB_ENV
 
-      - name: Compile launcher and Steam addon
+      - name: Compile launcher
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
-          clang-cl /std:c++20 /EHsc /MT /Od /bigobj /DGH_LAUNCHER /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"%GH_WDK%" /Icorpus/vendor/qrcodegen src/loader/guest_loader.cpp corpus/vendor/qrcodegen/qrcodegen.c /Fe:stage/p0_spike_host.exe /link WindowsApp.lib d3d11.lib d3d12.lib dxgi.lib ws2_32.lib d2d1.lib dwrite.lib gdi32.lib user32.lib windowscodecs.lib winhttp.lib bcrypt.lib /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /APPCONTAINER || exit /b 1
+          clang-cl /std:c++20 /EHsc /MT /Od /bigobj /wd4996 /clang:-Wno-deprecated-declarations /DGH_LAUNCHER /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"%GH_WDK%" /Icorpus/vendor/qrcodegen src/loader/guest_loader.cpp corpus/vendor/qrcodegen/qrcodegen.c /Fe:stage/p0_spike_host.exe /link WindowsApp.lib d3d11.lib d3d12.lib dxgi.lib ws2_32.lib d2d1.lib dwrite.lib gdi32.lib user32.lib windowscodecs.lib winhttp.lib bcrypt.lib /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /APPCONTAINER || exit /b 1
+
+      - name: Compile Steam addon
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
           git clone --depth 1 --branch v1.3.1 https://github.com/madler/zlib.git _zlib || exit /b 1
           clang-cl /std:c++20 /EHsc /MT /O2 /LD /I_zlib /Icorpus/downloader /Icorpus/downloader/vendor /Icorpus/vendor/qrcodegen corpus/addons/steam/steam_addon.cpp corpus/downloader/vendor/zstddeclib.c corpus/downloader/vendor/LzmaDec.c corpus/vendor/qrcodegen/qrcodegen.c _zlib/adler32.c _zlib/crc32.c _zlib/inflate.c _zlib/inftrees.c _zlib/inffast.c _zlib/zutil.c /Fe:addon.dll /link kernel32.lib winhttp.lib ws2_32.lib bcrypt.lib || exit /b 1
           copy _zlib\LICENSE dist\zlib-LICENSE.txt
+
+      - name: Create Xbox MSIX
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
           "%WindowsSdkVerBinPath%x64\makepri.exe" createconfig /cf "%CD%\pri.xml" /dq en-US /o || exit /b 1
           "%WindowsSdkVerBinPath%x64\makepri.exe" new /pr "%CD%\stage" /cf "%CD%\pri.xml" /of "%CD%\stage\resources.pri" /o || exit /b 1
           "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /o /h SHA256 /d stage /p dist\GreenhouseFork.msix || exit /b 1
@@ -96,15 +112,23 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
           $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=GreenhouseFork" -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}") -CertStoreLocation "Cert:\CurrentUser\My"
+
           $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+
           & $tool.FullName sign /fd SHA256 /s My /sha1 $cert.Thumbprint dist\GreenhouseFork.msix
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
           Export-Certificate -Cert $cert -FilePath dist\GreenhouseFork.cer | Out-Null
           Import-Certificate -FilePath dist\GreenhouseFork.cer -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
+
           & $tool.FullName verify /pa dist\GreenhouseFork.msix
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
           Remove-Item "$env:RUNNER_TEMP/gh-fork.pem" -Force
+          git diff -- src/loader corpus/downloader | Set-Content -Encoding utf8 dist/source-changes.patch
+          git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
 
       - uses: actions/upload-artifact@v4
         with:
