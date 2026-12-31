@@ -1,4 +1,4 @@
-name: Build Greenhouse HTTPS QR
+name: Build Greenhouse WSS
 on:
   workflow_dispatch:
   push:
@@ -47,7 +47,7 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.2').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.3').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -186,6 +186,191 @@ jobs:
           part = part.replace('L"Connecting to Steam…"', 'L"Requesting Steam QR over HTTPS…"')
           s = s[:a] + part + s[b:]
           p.write_text(s,encoding='utf-8')
+          # Keep the existing approved QR login and replace only the CM transport.
+          p = Path('corpus/downloader/cm_downloader.h')
+          s = p.read_text(encoding='utf-8')
+          s = replace_one(s, '#include "zlib.h"', '#include "zlib.h"\n#include <memory>\n#include "../../src/loader/gh_json.h"')
+          ws_helper = r'''
+          // Steam CM discovery over verified HTTPS, followed by a TLS WebSocket.
+          // No legacy TCP channel encryption or VT01 framing is used on this transport.
+          struct WssEndpoint { std::wstring host; unsigned short port; };
+          inline std::vector<WssEndpoint> wss_endpoints(const Bytes& data) {
+              std::vector<WssEndpoint> result;
+              ghjson::Value root;
+              std::string err;
+              if (!ghjson::Parser::Parse(reinterpret_cast<const char*>(data.data()), data.size(), root, err)) return result;
+              auto response = root.get("response");
+              auto list = response ? response->get("serverlist") : nullptr;
+              if (!list || !list->isArr()) return result;
+              for (const auto& item : list->arr) {
+                  auto ep = item.get("endpoint");
+                  auto type = item.get("type");
+                  if (!ep || !ep->isStr() || (type && (!type->isStr() || type->s != "websockets"))) continue;
+                  const std::string& endpoint = ep->s;
+                  auto colon = endpoint.rfind(':');
+                  if (colon == std::string::npos || colon > 253 || colon == 0) continue;
+                  std::string host = endpoint.substr(0, colon);
+                  const std::string suffix = ".steamserver.net";
+                  if (host.size() <= suffix.size() || host.compare(host.size()-suffix.size(), suffix.size(), suffix) != 0) continue;
+                  bool valid = true;
+                  for (unsigned char c : host)
+                      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) valid = false;
+                  if (!valid || host.find("..") != std::string::npos) continue;
+                  unsigned port = 0;
+                  if (endpoint.size() - colon < 2 || endpoint.size() - colon > 6) continue;
+                  for (size_t i = colon+1; i < endpoint.size(); ++i) {
+                      char c = endpoint[i];
+                      if (c < '0' || c > '9') { valid = false; break; }
+                      port = port*10 + unsigned(c-'0');
+                  }
+                  if (!valid || port == 0 || port > 65535) continue;
+                  WssEndpoint entry{std::wstring(host.begin(), host.end()), static_cast<unsigned short>(port)};
+                  bool duplicate = false;
+                  for (const auto& old : result) if (old.host == entry.host && old.port == entry.port) duplicate = true;
+                  if (!duplicate) result.push_back(std::move(entry));
+                  if (result.size() >= 64) break;
+              }
+              std::stable_partition(result.begin(), result.end(), [](const WssEndpoint& ep){ return ep.port == 443; });
+              return result;
+          }
+          inline bool wss_no_redirect(HINTERNET h) {
+              DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+              return WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) != FALSE;
+          }
+          inline DWORD wss_http_status(HINTERNET req) {
+              DWORD code = 0, size = sizeof(code);
+              if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                  WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX)) return 0;
+              return code;
+          }
+          inline std::vector<WssEndpoint> wss_directory(HINTERNET session) {
+              QrWebHandle con{WinHttpConnect(session, L"api.steampowered.com", 443, 0)};
+              if (!con.h) return {};
+              QrWebHandle req{WinHttpOpenRequest(con.h, L"GET",
+                  L"/ISteamDirectory/GetCMListForConnect/v1/?cellid=0&cmtype=websockets&format=json",
+                  nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+              if (!req.h || !wss_no_redirect(req.h) ||
+                  !WinHttpSendRequest(req.h, nullptr, 0, nullptr, 0, 0, 0) ||
+                  !WinHttpReceiveResponse(req.h, nullptr)) {
+                  ghlog("WSS directory transport error=" + std::to_string(GetLastError()));
+                  return {};
+              }
+              DWORD status = wss_http_status(req.h);
+              if (status != 200) { ghlog("WSS directory status=" + std::to_string(status)); return {}; }
+              Bytes b;
+              uint8_t chunk[4096];
+              constexpr size_t cap = 512 * 1024;
+              for (;;) {
+                  DWORD got = 0;
+                  if (!WinHttpReadData(req.h, chunk, sizeof(chunk), &got) || got > sizeof(chunk) || got > cap - b.size()) return {};
+                  if (!got) break;
+                  b.insert(b.end(), chunk, chunk+got);
+              }
+              return wss_endpoints(b);
+          }
+          class WssChannel {
+              HINTERNET session = nullptr, connection = nullptr, socket = nullptr;
+              static constexpr size_t max_message = 32 * 1024 * 1024;
+              void reset_connection() {
+                  if (socket) { WinHttpCloseHandle(socket); socket = nullptr; }
+                  if (connection) { WinHttpCloseHandle(connection); connection = nullptr; }
+              }
+          public:
+              WssChannel() = default;
+              WssChannel(const WssChannel&) = delete;
+              WssChannel& operator=(const WssChannel&) = delete;
+              ~WssChannel() { reset_connection(); if (session) WinHttpCloseHandle(session); }
+              bool open() {
+                  session = WinHttpOpen(L"Greenhouse Xbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+                  if (!session || !WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000)) {
+                      ghlog("WSS session error=" + std::to_string(GetLastError())); return false;
+                  }
+                  auto endpoints = wss_directory(session);
+                  ghlog("WSS directory count=" + std::to_string(endpoints.size()));
+                  unsigned attempts = 0;
+                  for (const auto& endpoint : endpoints) {
+                      if (++attempts > 3 || cancelled()) break;
+                      reset_connection();
+                      connection = WinHttpConnect(session, endpoint.host.c_str(), endpoint.port, 0);
+                      if (!connection) { ghlog("WSS connect error=" + std::to_string(GetLastError())); continue; }
+                      QrWebHandle req{WinHttpOpenRequest(connection, L"GET", L"/cmsocket/", nullptr,
+                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+                      if (!req.h || !wss_no_redirect(req.h) ||
+                          !WinHttpSetOption(req.h, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
+                          !WinHttpSendRequest(req.h, nullptr, 0, nullptr, 0, 0, 0) ||
+                          !WinHttpReceiveResponse(req.h, nullptr)) {
+                          ghlog("WSS upgrade error=" + std::to_string(GetLastError())); continue;
+                      }
+                      DWORD status = wss_http_status(req.h);
+                      if (status != 101) { ghlog("WSS upgrade status=" + std::to_string(status)); continue; }
+                      socket = WinHttpWebSocketCompleteUpgrade(req.h, 0);
+                      if (!socket) { ghlog("WSS complete error=" + std::to_string(GetLastError())); continue; }
+                      ghlog("WSS connected");
+                      return true;
+                  }
+                  return false;
+              }
+              bool send(const Bytes& data) {
+                  if (!socket || data.empty() || data.size() > max_message) return false;
+                  DWORD err = WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+                      const_cast<uint8_t*>(data.data()), DWORD(data.size()));
+                  if (err != NO_ERROR) ghlog("WSS send error=" + std::to_string(err));
+                  return err == NO_ERROR;
+              }
+              bool receive(Bytes& out) {
+                  if (!socket) return false;
+                  out.clear();
+                  uint8_t chunk[16384];
+                  const DWORD start = GetTickCount();
+                  do {
+                      DWORD got = 0;
+                      WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+                      DWORD err = WinHttpWebSocketReceive(socket, chunk, sizeof(chunk), &got, &type);
+                      if (err != NO_ERROR) { ghlog("WSS receive error=" + std::to_string(err)); return false; }
+                      if (type != WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE &&
+                          type != WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) {
+                          ghlog("WSS non-binary or closed"); return false;
+                      }
+                      if (got > sizeof(chunk) || got > max_message - out.size()) return false;
+                      out.insert(out.end(), chunk, chunk+got);
+                      if (type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) return out.size() >= 4;
+                      if (cancelled()) return false;
+                  } while (GetTickCount() - start < 30000);
+                  ghlog("WSS message deadline");
+                  return false;
+              }
+          };
+          '''
+          s = replace_one(s, 'struct CmClient {', ws_helper + '\nstruct CmClient {')
+          a = s.index('    SOCKET s=INVALID_SOCKET;', s.index('struct CmClient {'))
+          b = s.index('    uint64_t steamid=', a)
+          s = s[:a] + '    std::unique_ptr<WssChannel> channel;\n    void close(){ channel.reset(); }\n' + s[b:]
+          a = s.index('    bool recv_message(', s.index('struct CmClient {'))
+          b = s.index('    Bytes header(', a)
+          s = s[:a] + '''    bool send_enc(const Bytes& p){ return channel && channel->send(p); }
+              bool recv_dec(Bytes& p){ return channel && channel->receive(p); }
+          ''' + s[b:]
+          a = s.index('    bool connect_and_secure(){', s.index('struct CmClient {'))
+          b = s.index('    void parse_licenses(', a)
+          s = s[:a] + '''    bool connect_and_secure(){
+                  close();
+                  channel = std::make_unique<WssChannel>();
+                  if (!channel->open()) { close(); return false; }
+                  return true;
+              }
+          ''' + s[b:]
+          s = replace_one(s, 'ghlog("logon-resp er="+std::to_string(er)+" cm.steamid="+std::to_string(m.steamid)+" sess="+std::to_string(m.sessionid));', 'ghlog("logon-resp er="+std::to_string(er));')
+          # Wipe the token-bearing buffers after the send, on both success and failure.
+          s = replace_one(s, 'pb_str(body,108,token);                      // access_token (refresh token)\n        if(!send_enc(build_proto_frame(EMsg_ClientLogon,header(),body)))return false; return await_logon(); }', 'pb_str(body,108,token);                      // access_token (refresh token)\n        QrWipe wipe_body{body}; Bytes msg=build_proto_frame(EMsg_ClientLogon,header(),body); QrWipe wipe_msg{msg};\n        if(!send_enc(msg))return false; return await_logon(); }')
+          p.write_text(s,encoding='utf-8')
+          import re
+          for p in (Path('corpus/downloader/cm_downloader.h'), Path('corpus/downloader/cm_workshop.h'), Path('corpus/addons/steam/steam_addon.cpp')):
+              s = p.read_text(encoding='utf-8')
+              s = re.sub(r'if\s*\(\s*(c|cm)\.s\s*!=\s*INVALID_SOCKET\s*\)\s*closesocket\(\1\.s\);', r'\1.close();', s)
+              s = re.sub(r'closesocket\((c|cm)\.s\);', r'\1.close();', s)
+              assert not re.search(r'\b(?:c|cm)\.s\b', s), 'Unhandled legacy socket access'
+              s = s.replace('c.close(); WSACleanup();', 'c.close();')
+              p.write_text(s,encoding='utf-8')
           '@ | python -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Find or fetch WDK headers
@@ -222,9 +407,9 @@ jobs:
       - name: Sign repository and app
         shell: pwsh
         run: |
-          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.1 --name "Steam HTTPS QR login" --provides steam-runtime addon.dll
+          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.2 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 2 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 3 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -241,6 +426,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-HTTPS
+          name: Greenhouse-Fork-WSS
           path: dist/
           if-no-files-found: error
