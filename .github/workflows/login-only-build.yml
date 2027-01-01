@@ -1,0 +1,311 @@
+name: Build Greenhouse Login Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [login-only]
+    paths:
+      - .github/workflows/login-only-build.yml
+permissions:
+  contents: read
+jobs:
+  launcher:
+    if: github.ref == 'refs/heads/login-only'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare isolated test package
+        shell: pwsh
+        run: |
+          python -m pip install cryptography
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python toolchain/ghpkg.py keygen --key "$env:RUNNER_TEMP/gh-login-test.pem" --label login-test --inc src/loader/gh_repo_keys.inc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @'
+          from pathlib import Path
+          import shutil
+          import json
+
+          # The Steam authentication changes are already committed on login-only.
+          # Do not reapply the old patch or build the fixed-answer Steam API shim.
+          addon = Path("corpus/addons/steam/steam_addon.cpp").read_text(encoding="utf-8")
+          cm = Path("corpus/downloader/cm_downloader.h").read_text(encoding="utf-8")
+          assert "WinHttpWebSocketCompleteUpgrade" in cm
+          assert "BeginAuthSessionViaQR" in cm
+          assert "GhAddonInit" in addon
+
+          def replace_one(path, old, new):
+              s = path.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"Unexpected source in {path}: {old[:60]}"
+              path.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+          # Distinct package identity and DevelopmentFiles directory preserve the working app.
+          for p in Path("src/loader").rglob("*"):
+              if p.suffix in (".cpp", ".h"):
+                  s = p.read_text(encoding="utf-8")
+                  t = s.replace(r"D:\\DevelopmentFiles", r"D:\\DevelopmentFiles\\gh_login_test")
+                  if t != s:
+                      p.write_text(t, encoding="utf-8")
+          p = Path("src/loader/guest_loader.cpp")
+          replace_one(p, "Greenhouse.P0Spike_mgw46vk3ppz9w", "Greenhouse.LoginTest_bg3d88rep3svy")
+          replace_one(p, "CoreApplication::Run(App());", "CoreApplication::Run(winrt::make<App>().as<IFrameworkViewSource>());")
+          replace_one(p, 'Diag("STAGE=entered_main");', r'CreateDirectoryW(L"D:\\DevelopmentFiles\\gh_login_test",nullptr);'+'\n    Diag("STAGE=entered_main");')
+          replace_one(Path("src/loader/gh_site.h"), '#define GH_SITE_URL "https://playgreenhouse.app"', '#define GH_SITE_URL ""')
+
+          stage = Path("stage")
+          stage.mkdir()
+          Path("dist").mkdir()
+          manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
+          assert 'Name="Greenhouse.Launcher"' in manifest and 'Publisher="CN=Greenhouse"' in manifest
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.LoginTest"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('Version="0.0.956.0"', 'Version="0.0.1009.11"').replace('Greenhouse Launcher', 'Greenhouse Login Test').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '6f88ef37-1f33-4d43-9de4-a9d1bc49ac72')
+          assert 'Version="0.0.1009.11"' in manifest
+          (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
+          shutil.copytree("src/host/Assets", stage/"Assets")
+          shutil.copytree("corpus/themes", stage/"themes")
+          (stage/"guest/web").mkdir(parents=True)
+          shutil.copy("corpus/web/console.html", stage/"guest/web/console.html")
+          shutil.copy("corpus/compat/compat.json", stage/"guest/compat.json")
+          for f in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
+              shutil.copy(f, stage/f)
+              shutil.copy(f, Path("dist")/f)
+
+          # Keep the title profiles that do not enable a fabricated login or disable sandboxing.
+          title_dir = stage/"guest/titles"
+          title_dir.mkdir()
+          for ident in ("cheeserolling", "hl2", "portal", "lethalcompany", "repo", "scratchcreek", "ghostoftsushima", "spider-man"):
+              source = Path("corpus/titles")/(ident+".ghtitle.json")
+              raw = source.read_text(encoding="utf-8")
+              title = json.loads(raw)
+              assert title["schema"] == "greenhouse.title/1" and title["id"] == ident
+              assert "gh_x86_steam" not in raw and "--no-sandbox" not in raw
+              shutil.copyfile(source, title_dir/source.name)
+          shutil.copyfile("corpus/compat/compat.json", "dist/upstream-compatibility.json")
+
+          # Genuine Valve files only, fetched from the pinned vendor URL at install time.
+          p = Path("src/loader/launcher_ui.h")
+          replace_one(p, 'if (p.id != "steam-runtime" || p.files.empty()) continue;', 'if (p.id != "steam-client-runtime64" || p.files.empty()) continue;')
+          replace_one(p, 'if (h != pin.sha256 && !(pin.sha256Alt && h == pin.sha256Alt)) {', 'if (h != (pin.sha256Alt ? pin.sha256Alt : pin.sha256)) {')
+          replace_one(p, 'if (_wcsicmp(base.c_str(), pin.name) == 0) {', 'if (!pin.opt && _wcsicmp(base.c_str(), pin.name) == 0) {')
+          spec = json.loads(Path("corpus/addons/steam-runtime/vendor.json").read_text(encoding="utf-8"))
+          assert spec["schema"] == "greenhouse.vendor/1"
+          expect = {"steamclient64.dll", "tier0_s64.dll", "vstdlib_s64.dll"}
+          assert spec["source"]["url"].startswith("https://client-update.steamstatic.com/")
+          files = [f for f in spec["files"] if f["entry"] in expect]
+          assert {f["entry"] for f in files} == expect and all(set(f) == {"entry"} for f in files)
+          spec["id"] = "steam-client-runtime64"
+          spec["name"] = "Steam client runtime (64-bit)"
+          spec["notes"] = "Unmodified Valve runtime from the pinned vendor archive; successful real Steam authentication is still required."
+          spec["provides"] = ["runtime:steamclient64"]
+          spec["files"] = files
+          Path("steam-client-runtime64.vendor.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+          print("Prepared independent Login Test package, keeping the three committed authentication changes.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Find or fetch WDK headers
+        shell: pwsh
+        run: |
+          $root = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+          $h = Get-ChildItem $root -Filter d3dumddi.h -Recurse | Select-Object -First 1
+          if (-not $h) {
+            nuget install Microsoft.Windows.WDK.x64 -Version 10.0.26100.1 -OutputDirectory "$env:RUNNER_TEMP\wdk" -IgnoreDependencies -NonInteractive
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $h = Get-ChildItem "$env:RUNNER_TEMP\wdk" -Filter d3dumddi.h -Recurse | Select-Object -First 1
+          }
+          if (!$h) { throw "WDK header not found" }
+          "GH_WDK=$($h.DirectoryName)" >> $env:GITHUB_ENV
+      - name: Compile launcher
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          clang-cl /std:c++20 /EHsc /MT /O2 /bigobj /wd4996 /clang:-Wno-deprecated-declarations /DGH_LAUNCHER /DGH_X86_GUEST /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"%GH_WDK%" /Icorpus/vendor/qrcodegen src/loader/guest_loader.cpp corpus/vendor/qrcodegen/qrcodegen.c /Fe:stage/p0_spike_host.exe /link WindowsApp.lib d3d11.lib d3d12.lib dxgi.lib ws2_32.lib d2d1.lib dwrite.lib gdi32.lib user32.lib windowscodecs.lib winhttp.lib bcrypt.lib /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /APPCONTAINER || exit /b 1
+      - name: Build original x64 Unity and TLS compatibility helpers
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          if not exist stage\guest mkdir stage\guest
+          if not exist helper-build mkdir helper-build
+          clang-cl --target=x86_64-pc-windows-msvc /std:c++20 /EHsc /MT /O2 /LD /Fo:helper-build\opengl32.obj corpus/shims/opengl32_stub.cpp /Fe:stage/guest/opengl32.dll /link kernel32.lib /DLL /ENTRY:_DllMainCRTStartup /IMPLIB:helper-build\opengl32.lib || exit /b 1
+          clang-cl --target=x86_64-pc-windows-msvc /std:c++20 /EHsc /MT /O2 /LD /Fo:helper-build\ghwmm.obj corpus/shims/ghwmm.cpp /Fe:stage/guest/ghwmm.dll /link kernel32.lib /DLL /ENTRY:_DllMainCRTStartup /IMPLIB:helper-build\ghwmm.lib || exit /b 1
+          for /L %%N in (0,1,15) do (
+            clang-cl --target=x86_64-pc-windows-msvc /std:c++20 /EHsc /MT /O2 /LD /Fo:helper-build\ghtls%%N.obj corpus/shims/ghtls.cpp /Fe:stage/guest/ghtls%%N.dll /link kernel32.lib /DLL /ENTRY:_DllMainCRTStartup /IMPLIB:helper-build\ghtls%%N.lib || exit /b 1
+          )
+          for %%E in (stage\guest\*.exp stage\guest\*.lib) do if exist "%%E" del "%%E"
+      - name: Verify original helper DLL packaging
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import struct
+
+          base = Path("stage/guest")
+          expected = ["opengl32.dll", "ghwmm.dll"] + [f"ghtls{i}.dll" for i in range(16)]
+          for name in expected:
+              p = base/name
+              assert p.is_file(), f"Missing required compatibility helper: {name}"
+              data = p.read_bytes()
+              assert data[:2] == b"MZ", name
+              pe = struct.unpack_from("<I", data, 0x3c)[0]
+              assert data[pe:pe+4] == b"PE\0\0", name
+              machine, _, _, _, _, opt_size, flags = struct.unpack_from("<HHIIIHH", data, pe+4)
+              opt = pe+24
+              assert machine == 0x8664 and flags & 0x2000 and opt_size >= 240, f"Not x64 DLL: {name}"
+              assert struct.unpack_from("<H", data, opt)[0] == 0x20b, name
+              assert struct.unpack_from("<I", data, opt+112)[0] != 0, f"No export directory: {name}"
+              if name.startswith("ghtls"):
+                  tls_rva, tls_bytes = struct.unpack_from("<II", data, opt+112+9*8)
+                  assert tls_rva and tls_bytes >= 40, f"No x64 TLS directory: {name}"
+          assert len(list(base.glob("ghtls*.dll"))) == 16
+          assert not list(base.glob("*.exp")) and not list(base.glob("*.lib"))
+          print(f"Verified all {len(expected)} original x64 helper DLLs, including sixteen TLS directories.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build open-source 32-bit guest system libraries
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:ProgramFiles/LLVM/bin/llvm-dlltool.exe") {
+            $env:PATH = "$env:ProgramFiles/LLVM/bin;$env:PATH"
+          }
+          @'
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import struct
+          from tempfile import TemporaryDirectory
+
+          # Build only the open-source guest-side compatibility libraries; no vendor binaries.
+          src = Path("corpus/x86sys").resolve()
+          out = Path("stage/guest/x86").resolve()
+          out.mkdir(parents=True, exist_ok=True)
+          for tool in ("clang-cl", "lld-link", "llvm-dlltool"):
+              if not shutil.which(tool):
+                  raise SystemExit(f"Required LLVM tool missing: {tool}")
+
+          def run(*args):
+              subprocess.run([str(a) for a in args], check=True)
+
+          def build_obj(source, output, crt=True):
+              flags = ["/arch:SSE2", "/Gs1000000", "-Wno-incompatible-library-redeclaration", "-Wno-builtin-requires-header"] if crt else []
+              run("clang-cl", "--target=i386-pc-windows-msvc", "/c", "/O2", "/GS-", "/Zl", "-fno-builtin", *flags, source, f"/Fo:{output}")
+
+          def link(dll, definition, implib, *objects):
+              run("lld-link", "/dll", "/entry:DllMainCRTStartup", "/nodefaultlib",
+                  "/dynamicbase", "/safeseh:no", "/machine:x86", f"/def:{definition}", f"/out:{dll}", f"/implib:{implib}", *objects)
+
+          def check_x86_dll(path):
+              with path.open("rb") as f:
+                  assert f.read(2) == b"MZ", f"Invalid DLL: {path.name}"
+                  f.seek(0x3c)
+                  pe = struct.unpack("<I", f.read(4))[0]
+                  f.seek(pe)
+                  assert f.read(4) == b"PE\0\0"
+                  machine, sections, ts, ptr, syms, optlen, flags = struct.unpack("<HHIIIHH", f.read(20))
+                  assert machine == 0x14c and flags & 0x2000, f"Not PE32 DLL: {path.name}"
+                  assert struct.unpack("<H", f.read(2))[0] == 0x10b
+
+          with TemporaryDirectory(prefix="gh-x86-") as tmp:
+              temp = Path(tmp)
+              msvcrt = src/"msvcrt"
+              ucrt = src/"ucrt"
+              mlib = temp/"kernel32_crt.lib"
+              run("llvm-dlltool", "-m", "i386", "-k", "-d", msvcrt/"kernel32.def", "-l", mlib)
+              obj = temp/"msvcrt.obj"
+              build_obj(msvcrt/"msvcrt.c", obj)
+              link(out/"msvcrt.dll", msvcrt/"msvcrt.def", temp/"msvcrt.lib", obj, mlib)
+
+              udef = temp/"kernel32_ucrt.def"
+              udef.write_text((msvcrt/"kernel32.def").read_text() + "\n" + (ucrt/"kernel32_extra.def").read_text(), encoding="utf-8")
+              ulib = temp/"kernel32_ucrt.lib"
+              run("llvm-dlltool", "-m", "i386", "-k", "-d", udef, "-l", ulib)
+              run(sys.executable, ucrt/"gen_defs.py", temp)
+              uobj = temp/"ucrt.obj"
+              build_obj(ucrt/"ucrt.c", uobj)
+              base_lib = temp/"ucrtbase.lib"
+              link(out/"ucrtbase.dll", temp/"ucrtbase.def", base_lib, uobj, ulib)
+              forwarder = temp/"fwd.obj"
+              build_obj(ucrt/"fwd.c", forwarder, crt=False)
+              for definition in sorted(temp.glob("*.def")):
+                  name = definition.stem
+                  if name in ("ucrtbase", "kernel32_ucrt"):
+                      continue
+                  link(out/(name+".dll"), definition, temp/(name+".lib"), forwarder, base_lib)
+
+          files = sorted(out.glob("*.dll"))
+          assert len(files) > 2, "Missing x86 runtime forwarders"
+          for p in files:
+              check_x86_dll(p)
+          # Linker byproducts belong outside the app.
+          for p in out.glob("*.exp"):
+              p.unlink()
+          for p in out.glob("*.lib"):
+              p.unlink()
+          print(f"Verified {len(files)} PE32 guest compatibility DLLs.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile Steam addon
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          git clone --depth 1 --branch v1.3.1 https://github.com/madler/zlib.git _zlib || exit /b 1
+          clang-cl /std:c++20 /EHsc /MT /O2 /LD /I_zlib /Icorpus/downloader /Icorpus/downloader/vendor /Icorpus/vendor/qrcodegen corpus/addons/steam/steam_addon.cpp corpus/downloader/vendor/zstddeclib.c corpus/downloader/vendor/LzmaDec.c corpus/vendor/qrcodegen/qrcodegen.c _zlib/adler32.c _zlib/crc32.c _zlib/inflate.c _zlib/inftrees.c _zlib/inffast.c _zlib/zutil.c /Fe:addon.dll /link kernel32.lib winhttp.lib ws2_32.lib bcrypt.lib || exit /b 1
+          copy _zlib\LICENSE dist\zlib-LICENSE.txt
+      - name: Create Xbox MSIX
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          "%WindowsSdkVerBinPath%x64\makepri.exe" createconfig /cf "%CD%\pri.xml" /dq en-US /o || exit /b 1
+          "%WindowsSdkVerBinPath%x64\makepri.exe" new /pr "%CD%\stage" /cf "%CD%\pri.xml" /of "%CD%\stage\resources.pri" /o || exit /b 1
+          "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /o /h SHA256 /d stage /p dist\GreenhouseLoginTest.msix || exit /b 1
+      - name: Generate verified Valve runtime recipe (no proprietary binaries published)
+        shell: pwsh
+        run: |
+          python toolchain/ghpkg.py vendor --repo dist/repo --version 1.0.0.0 --min-loader 0.0.1009.11 steam-client-runtime64.vendor.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @'
+          from pathlib import Path
+          import json
+          directory = Path("dist/repo/packages/steam-client-runtime64/1.0.0.0")
+          manifest = json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
+          # Compare signed-recipe output to the loader's existing pristine pins.
+          expected = {
+              "steamclient64.dll": "71b391fe9f3e2006cbc81a5c75eef3eb4186012deabfdb2c8b7e8d4850ecf640",
+              "tier0_s64.dll": "af89cb6e94b20a5660d8f33427460fcd3b5e43e16b13372321d09cebab1288b8",
+              "vstdlib_s64.dll": "9bb287b195f0a246f68ea462371178d9a2ebc23b03df295606ef189910aee2d2",
+          }
+          assert {item["path"] for item in manifest["files"]} == set(expected)
+          for item in manifest["files"]:
+              assert item["sha256"] == expected[item["path"]] == item["from"]["sha256"]
+              assert not item["from"].get("patches")
+              assert item["from"]["url"].startswith("https://client-update.steamstatic.com/")
+          assert list(directory.iterdir()) == [directory/"manifest.json"]
+          assert not any(p.name.lower() in expected for p in Path("stage").rglob("*"))
+          print("Verified three vendor-only file recipes; no Valve binary staged or published.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Sign repository and app
+        shell: pwsh
+        run: |
+          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.5 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python toolchain/ghpkg.py index --repo dist/repo --serial 1 --key "$env:RUNNER_TEMP/gh-login-test.pem"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc --fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=GreenhouseFork" -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}") -CertStoreLocation "Cert:\CurrentUser\My"
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $tool.FullName sign /fd SHA256 /s My /sha1 $cert.Thumbprint dist\GreenhouseLoginTest.msix
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Export-Certificate -Cert $cert -FilePath dist\GreenhouseLoginTest.cer | Out-Null
+          Import-Certificate -FilePath dist\GreenhouseLoginTest.cer -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
+          & $tool.FullName verify /pa dist\GreenhouseLoginTest.msix
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Remove-Item "$env:RUNNER_TEMP/gh-login-test.pem" -Force
+          git diff -- src/loader corpus/downloader corpus/addons/steam | Set-Content -Encoding utf8 dist/source-changes.patch
+          git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Greenhouse-Login-Test
+          path: dist/
+          if-no-files-found: error
