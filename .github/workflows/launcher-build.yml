@@ -1,4 +1,4 @@
-name: Build Greenhouse WSS
+name: Build Greenhouse WSS x86
 on:
   workflow_dispatch:
   push:
@@ -47,12 +47,13 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.3').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.4').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
           (stage/"guest/web").mkdir(parents=True)
           shutil.copy("corpus/web/console.html", stage/"guest/web/console.html")
+          shutil.copy("corpus/compat/compat.json", stage/"guest/compat.json")
           for f in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
               shutil.copy(f, stage/f)
               shutil.copy(f, Path("dist")/f)
@@ -389,7 +390,90 @@ jobs:
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
-          clang-cl /std:c++20 /EHsc /MT /Od /bigobj /wd4996 /clang:-Wno-deprecated-declarations /DGH_LAUNCHER /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"%GH_WDK%" /Icorpus/vendor/qrcodegen src/loader/guest_loader.cpp corpus/vendor/qrcodegen/qrcodegen.c /Fe:stage/p0_spike_host.exe /link WindowsApp.lib d3d11.lib d3d12.lib dxgi.lib ws2_32.lib d2d1.lib dwrite.lib gdi32.lib user32.lib windowscodecs.lib winhttp.lib bcrypt.lib /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /APPCONTAINER || exit /b 1
+          clang-cl /std:c++20 /EHsc /MT /O2 /bigobj /wd4996 /clang:-Wno-deprecated-declarations /DGH_LAUNCHER /DGH_X86_GUEST /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"%GH_WDK%" /Icorpus/vendor/qrcodegen src/loader/guest_loader.cpp corpus/vendor/qrcodegen/qrcodegen.c /Fe:stage/p0_spike_host.exe /link WindowsApp.lib d3d11.lib d3d12.lib dxgi.lib ws2_32.lib d2d1.lib dwrite.lib gdi32.lib user32.lib windowscodecs.lib winhttp.lib bcrypt.lib /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /APPCONTAINER || exit /b 1
+      - name: Build open-source 32-bit guest system libraries
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:ProgramFiles/LLVM/bin/llvm-dlltool.exe") {
+            $env:PATH = "$env:ProgramFiles/LLVM/bin;$env:PATH"
+          }
+          @'
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import struct
+          from tempfile import TemporaryDirectory
+
+          # Build only the open-source guest-side compatibility libraries; no vendor binaries.
+          src = Path("corpus/x86sys").resolve()
+          out = Path("stage/guest/x86").resolve()
+          out.mkdir(parents=True, exist_ok=True)
+          for tool in ("clang-cl", "lld-link", "llvm-dlltool"):
+              if not shutil.which(tool):
+                  raise SystemExit(f"Required LLVM tool missing: {tool}")
+
+          def run(*args):
+              subprocess.run([str(a) for a in args], check=True)
+
+          def build_obj(source, output, crt=True):
+              flags = ["/arch:SSE2", "/Gs1000000", "-Wno-incompatible-library-redeclaration", "-Wno-builtin-requires-header"] if crt else []
+              run("clang-cl", "--target=i386-pc-windows-msvc", "/c", "/O2", "/GS-", "/Zl", "-fno-builtin", *flags, source, f"/Fo:{output}")
+
+          def link(dll, definition, implib, *objects):
+              run("lld-link", "/dll", "/entry:DllMainCRTStartup", "/nodefaultlib",
+                  "/dynamicbase", "/safeseh:no", "/machine:x86", f"/def:{definition}", f"/out:{dll}", f"/implib:{implib}", *objects)
+
+          def check_x86_dll(path):
+              with path.open("rb") as f:
+                  assert f.read(2) == b"MZ", f"Invalid DLL: {path.name}"
+                  f.seek(0x3c)
+                  pe = struct.unpack("<I", f.read(4))[0]
+                  f.seek(pe)
+                  assert f.read(4) == b"PE\0\0"
+                  machine, sections, ts, ptr, syms, optlen, flags = struct.unpack("<HHIIIHH", f.read(20))
+                  assert machine == 0x14c and flags & 0x2000, f"Not PE32 DLL: {path.name}"
+                  assert struct.unpack("<H", f.read(2))[0] == 0x10b
+
+          with TemporaryDirectory(prefix="gh-x86-") as tmp:
+              temp = Path(tmp)
+              msvcrt = src/"msvcrt"
+              ucrt = src/"ucrt"
+              mlib = temp/"kernel32_crt.lib"
+              run("llvm-dlltool", "-m", "i386", "-k", "-d", msvcrt/"kernel32.def", "-l", mlib)
+              obj = temp/"msvcrt.obj"
+              build_obj(msvcrt/"msvcrt.c", obj)
+              link(out/"msvcrt.dll", msvcrt/"msvcrt.def", temp/"msvcrt.lib", obj, mlib)
+
+              udef = temp/"kernel32_ucrt.def"
+              udef.write_text((msvcrt/"kernel32.def").read_text() + "\n" + (ucrt/"kernel32_extra.def").read_text(), encoding="utf-8")
+              ulib = temp/"kernel32_ucrt.lib"
+              run("llvm-dlltool", "-m", "i386", "-k", "-d", udef, "-l", ulib)
+              run(sys.executable, ucrt/"gen_defs.py", temp)
+              uobj = temp/"ucrt.obj"
+              build_obj(ucrt/"ucrt.c", uobj)
+              base_lib = temp/"ucrtbase.lib"
+              link(out/"ucrtbase.dll", temp/"ucrtbase.def", base_lib, uobj, ulib)
+              forwarder = temp/"fwd.obj"
+              build_obj(ucrt/"fwd.c", forwarder, crt=False)
+              for definition in sorted(temp.glob("*.def")):
+                  name = definition.stem
+                  if name in ("ucrtbase", "kernel32_ucrt"):
+                      continue
+                  link(out/(name+".dll"), definition, temp/(name+".lib"), forwarder, base_lib)
+
+          files = sorted(out.glob("*.dll"))
+          assert len(files) > 2, "Missing x86 runtime forwarders"
+          for p in files:
+              check_x86_dll(p)
+          # Linker byproducts belong outside the app.
+          for p in out.glob("*.exp"):
+              p.unlink()
+          for p in out.glob("*.lib"):
+              p.unlink()
+          print(f"Verified {len(files)} PE32 guest compatibility DLLs.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile Steam addon
         shell: cmd
         run: |
@@ -407,9 +491,9 @@ jobs:
       - name: Sign repository and app
         shell: pwsh
         run: |
-          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.2 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
+          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.3 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 3 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 4 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -426,6 +510,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-WSS
+          name: Greenhouse-Fork-x86
           path: dist/
           if-no-files-found: error
