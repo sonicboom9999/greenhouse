@@ -240,19 +240,13 @@ static int QrSignIn(Cred& out, int timeoutSec)
     std::vector<uint8_t> m; int size = 0;
     const DWORD start = GetTickCount();
     for (int attempt = 0; attempt < 5; ++attempt) {
-        if (Screen(nullptr, 0, L"Connecting to Steam…", L"B to skip")) { Log("sign-in skipped"); return 0; }
+        if (Screen(nullptr, 0, L"Requesting Steam QR over HTTPS…", L"B to skip")) { Log("sign-in skipped"); return 0; }
         ghdl::CmClient c;
-        if (!c.connect_and_secure() || !c.login_anon()) {
-            Log("sign-in: CM connect/anon logon failed (attempt " + std::to_string(attempt + 1) + ")");
-            if (c.s != INVALID_SOCKET) closesocket(c.s);
-            if (ScreenFor(3000, nullptr, 0, L"Can't reach Steam — retrying…", L"B to skip")) return 0;
-            continue;
-        }
+        Log("sign-in: HTTPS QR authentication");
         ghdl::CmClient::QrSession qs;
         int32_t er = c.qr_begin("Greenhouse Xbox", qs);
         if (er != 1 || !QrMatrix(qs.url, m, size)) {
             Log("sign-in: BeginAuthSessionViaQR er=" + std::to_string(er));
-            closesocket(c.s);
             if (ScreenFor(3000, nullptr, 0, L"Steam refused the sign-in request — retrying…", L"B to skip")) return 0;
             continue;
         }
@@ -262,17 +256,17 @@ static int QrSignIn(Cred& out, int timeoutSec)
         DWORD nextPoll = GetTickCount() + (DWORD)(qs.interval * 1000);
         for (;;) {
             const wchar_t* st = remoteSeen ? L"Approve the sign-in on your phone…" : L"Waiting for you to scan…";
-            if (Screen(&m, size, st, kHint)) { Log("sign-in skipped"); closesocket(c.s); return 0; }
+            if (Screen(&m, size, st, kHint)) { Log("sign-in skipped"); return 0; }
             if (timeoutSec > 0 && GetTickCount() - start > (DWORD)timeoutSec * 1000) {
-                Log("sign-in timed out"); closesocket(c.s); return 0;
+                Log("sign-in timed out"); return 0;
             }
             if ((int)(GetTickCount() - nextPoll) < 0) { Sleep(30); continue; }
             bool remote = false, rotated = false; std::string tok, acct;
             er = c.qr_poll(qs, remote, rotated, tok, acct);
             nextPoll = GetTickCount() + (DWORD)(qs.interval * 1000);
-            if (er != 1) {                    // challenge expired or the socket dropped: start over
+            if (er != 1) {                    // challenge expired or the HTTPS request failed: start over
                 Log("sign-in: poll er=" + std::to_string(er) + ", new session");
-                Scrub(tok); closesocket(c.s); break;
+                Scrub(tok); break;
             }
             if (remote && !remoteSeen) { remoteSeen = true; Log("sign-in: code scanned, waiting for approval"); }
             if (rotated) {
@@ -283,7 +277,6 @@ static int QrSignIn(Cred& out, int timeoutSec)
                 out.account = acct;
                 out.token.swap(tok);
                 Scrub(tok);
-                closesocket(c.s);
                 if (!out.sid || out.account.empty()) {
                     Log("sign-in: approved but the reply had no account/SteamID; not saved");
                     Scrub(out.token); return 0;
@@ -513,7 +506,7 @@ static int WorkshopQuery(uint32_t app, uint32_t sort, uint32_t page, const wchar
                 rc = 0;
             } else rc = -3;
         }
-        if (cm.s != INVALID_SOCKET) closesocket(cm.s);
+        cm.close();
     } else rc = ghdl::WorkshopQuery(app, c.sid, c.token, c.account, sort, page ? page : 1, q, items, &tot);
     Scrub(c.token);
     if (rc) { Log("workshop query app=" + std::to_string(app) + " sort=" + std::to_string(sort) + " rc=" + std::to_string(rc)); return rc; }

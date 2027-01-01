@@ -30,6 +30,8 @@
 #include <vector>
 #include <algorithm>
 #include "zlib.h"
+#include <memory>
+#include "../../src/loader/gh_json.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winhttp.lib")
@@ -441,14 +443,267 @@ inline void parse_app_depots_vdf(const Bytes& vdf,const std::string& branch,std:
         if(di.depot&&di.manifest) out.push_back(di); }
 }
 
+
+// QR sign-in uses Steam's HTTPS authentication service. No anonymous CM session
+// is required; ordinary mobile approval and authenticated CM logon still apply.
+inline std::string qr_https_form(const Bytes& input) {
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result = "format=protobuf_raw&input_protobuf_encoded=";
+    auto append = [&](char c) {
+        if (c == '+') result += "%2B";
+        else if (c == '/') result += "%2F";
+        else if (c == '=') result += "%3D";
+        else result += c;
+    };
+    for (size_t i = 0; i < input.size(); i += 3) {
+        uint32_t n = uint32_t(input[i]) << 16;
+        if (i + 1 < input.size()) n |= uint32_t(input[i + 1]) << 8;
+        if (i + 2 < input.size()) n |= input[i + 2];
+        append(alphabet[(n >> 18) & 63]);
+        append(alphabet[(n >> 12) & 63]);
+        append(i + 1 < input.size() ? alphabet[(n >> 6) & 63] : '=');
+        append(i + 2 < input.size() ? alphabet[n & 63] : '=');
+    }
+    return result;
+}
+// Validate wire structure before passing server bytes to the existing parser.
+inline bool qr_valid_proto(const Bytes& b) {
+    size_t p = 0;
+    auto var = [&](uint64_t& v) {
+        v = 0;
+        for (unsigned k = 0; k < 10 && p < b.size(); ++k) {
+            uint8_t c = b[p++];
+            if (k == 9 && c > 1) return false;
+            v |= uint64_t(c & 127) << (7 * k);
+            if (!(c & 128)) return true;
+        }
+        return false;
+    };
+    while (p < b.size()) {
+        uint64_t tag = 0, n = 0;
+        if (!var(tag) || (tag >> 3) == 0 || (tag >> 3) > 0x1fffffffu) return false;
+        switch (tag & 7) {
+            case 0: if (!var(n)) return false; continue;
+            case 1: n = 8; break;
+            case 2: if (!var(n)) return false; break;
+            case 5: n = 4; break;
+            default: return false;
+        }
+        if (n > b.size() - p) return false;
+        p += size_t(n);
+    }
+    return true;
+}
+inline bool qr_auth_url(const std::string& u) {
+    if (u.size() > 512 || u.rfind("https://s.team/q/", 0) != 0) return false;
+    for (unsigned char c : u) if (c <= 32 || c >= 127) return false;
+    return true;
+}
+struct QrWipe { Bytes& data; ~QrWipe() { if (!data.empty()) SecureZeroMemory(data.data(), data.size()); } };
+struct QrWebHandle { HINTERNET h; ~QrWebHandle() { if (h) WinHttpCloseHandle(h); } };
+inline int32_t qr_https(bool begin, const Bytes& body, Bytes& out) {
+    if (body.size() > 4096) return -2;
+    const wchar_t* path = begin ? L"/IAuthenticationService/BeginAuthSessionViaQR/v1/" : L"/IAuthenticationService/PollAuthSessionStatus/v1/";
+    QrWebHandle ses{WinHttpOpen(L"Greenhouse Xbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0)};
+    if (!ses.h || !WinHttpSetTimeouts(ses.h, 8000, 8000, 10000, 10000)) return -1;
+    QrWebHandle con{WinHttpConnect(ses.h, L"api.steampowered.com", 443, 0)};
+    if (!con.h) return -1;
+    QrWebHandle req{WinHttpOpenRequest(con.h, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+    if (!req.h) return -1;
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect))) return -1;
+    std::string form = qr_https_form(body);
+    BOOL sent = WinHttpSendRequest(req.h, L"Content-Type: application/x-www-form-urlencoded\r\n", DWORD(-1), form.data(), DWORD(form.size()), DWORD(form.size()), 0);
+    BOOL received = sent && WinHttpReceiveResponse(req.h, nullptr);
+    DWORD error = received ? 0 : GetLastError();
+    SecureZeroMemory(form.data(), form.size());
+    if (!received) {
+        ghlog("QR HTTPS transport error=" + std::to_string(error));
+        return -1;
+    }
+    DWORD status = 0, sl = sizeof(status);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX)) return -1;
+    if (status != 200) { ghlog("QR HTTPS status=" + std::to_string(status)); return -1; }
+    wchar_t erText[32] = {};
+    DWORD el = sizeof(erText);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CUSTOM, L"x-eresult", erText, &el, WINHTTP_NO_HEADER_INDEX)) return -2;
+    int32_t er = 0;
+    for (const wchar_t* p = erText; *p; ++p) {
+        if (*p < L'0' || *p > L'9' || er > 9999) return -2;
+        er = 10 * er + (*p - L'0');
+    }
+    if (begin || er != 1) ghlog("QR HTTPS result=" + std::to_string(er));
+    if (er != 1) return er;
+    constexpr size_t cap = 65536;
+    out.resize(cap);
+    size_t used = 0;
+    while (used < cap) {
+        DWORD got = 0;
+        if (!WinHttpReadData(req.h, out.data() + used, DWORD(cap - used), &got)) return -1;
+        if (!got) { out.resize(used); return qr_valid_proto(out) ? 1 : -2; }
+        used += got;
+    }
+    return -2;
+}
+
+
+// Steam CM discovery over verified HTTPS, followed by a TLS WebSocket.
+// No legacy TCP channel encryption or VT01 framing is used on this transport.
+struct WssEndpoint { std::wstring host; unsigned short port; };
+inline std::vector<WssEndpoint> wss_endpoints(const Bytes& data) {
+    std::vector<WssEndpoint> result;
+    ghjson::Value root;
+    std::string err;
+    if (!ghjson::Parser::Parse(reinterpret_cast<const char*>(data.data()), data.size(), root, err)) return result;
+    auto response = root.get("response");
+    auto list = response ? response->get("serverlist") : nullptr;
+    if (!list || !list->isArr()) return result;
+    for (const auto& item : list->arr) {
+        auto ep = item.get("endpoint");
+        auto type = item.get("type");
+        if (!ep || !ep->isStr() || (type && (!type->isStr() || type->s != "websockets"))) continue;
+        const std::string& endpoint = ep->s;
+        auto colon = endpoint.rfind(':');
+        if (colon == std::string::npos || colon > 253 || colon == 0) continue;
+        std::string host = endpoint.substr(0, colon);
+        const std::string suffix = ".steamserver.net";
+        if (host.size() <= suffix.size() || host.compare(host.size()-suffix.size(), suffix.size(), suffix) != 0) continue;
+        bool valid = true;
+        for (unsigned char c : host)
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) valid = false;
+        if (!valid || host.find("..") != std::string::npos) continue;
+        unsigned port = 0;
+        if (endpoint.size() - colon < 2 || endpoint.size() - colon > 6) continue;
+        for (size_t i = colon+1; i < endpoint.size(); ++i) {
+            char c = endpoint[i];
+            if (c < '0' || c > '9') { valid = false; break; }
+            port = port*10 + unsigned(c-'0');
+        }
+        if (!valid || port == 0 || port > 65535) continue;
+        WssEndpoint entry{std::wstring(host.begin(), host.end()), static_cast<unsigned short>(port)};
+        bool duplicate = false;
+        for (const auto& old : result) if (old.host == entry.host && old.port == entry.port) duplicate = true;
+        if (!duplicate) result.push_back(std::move(entry));
+        if (result.size() >= 64) break;
+    }
+    std::stable_partition(result.begin(), result.end(), [](const WssEndpoint& ep){ return ep.port == 443; });
+    return result;
+}
+inline bool wss_no_redirect(HINTERNET h) {
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    return WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) != FALSE;
+}
+inline DWORD wss_http_status(HINTERNET req) {
+    DWORD code = 0, size = sizeof(code);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX)) return 0;
+    return code;
+}
+inline std::vector<WssEndpoint> wss_directory(HINTERNET session) {
+    QrWebHandle con{WinHttpConnect(session, L"api.steampowered.com", 443, 0)};
+    if (!con.h) return {};
+    QrWebHandle req{WinHttpOpenRequest(con.h, L"GET",
+        L"/ISteamDirectory/GetCMListForConnect/v1/?cellid=0&cmtype=websockets&format=json",
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+    if (!req.h || !wss_no_redirect(req.h) ||
+        !WinHttpSendRequest(req.h, nullptr, 0, nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) {
+        ghlog("WSS directory transport error=" + std::to_string(GetLastError()));
+        return {};
+    }
+    DWORD status = wss_http_status(req.h);
+    if (status != 200) { ghlog("WSS directory status=" + std::to_string(status)); return {}; }
+    Bytes b;
+    uint8_t chunk[4096];
+    constexpr size_t cap = 512 * 1024;
+    for (;;) {
+        DWORD got = 0;
+        if (!WinHttpReadData(req.h, chunk, sizeof(chunk), &got) || got > sizeof(chunk) || got > cap - b.size()) return {};
+        if (!got) break;
+        b.insert(b.end(), chunk, chunk+got);
+    }
+    return wss_endpoints(b);
+}
+class WssChannel {
+    HINTERNET session = nullptr, connection = nullptr, socket = nullptr;
+    static constexpr size_t max_message = 32 * 1024 * 1024;
+    void reset_connection() {
+        if (socket) { WinHttpCloseHandle(socket); socket = nullptr; }
+        if (connection) { WinHttpCloseHandle(connection); connection = nullptr; }
+    }
+public:
+    WssChannel() = default;
+    WssChannel(const WssChannel&) = delete;
+    WssChannel& operator=(const WssChannel&) = delete;
+    ~WssChannel() { reset_connection(); if (session) WinHttpCloseHandle(session); }
+    bool open() {
+        session = WinHttpOpen(L"Greenhouse Xbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+        if (!session || !WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000)) {
+            ghlog("WSS session error=" + std::to_string(GetLastError())); return false;
+        }
+        auto endpoints = wss_directory(session);
+        ghlog("WSS directory count=" + std::to_string(endpoints.size()));
+        unsigned attempts = 0;
+        for (const auto& endpoint : endpoints) {
+            if (++attempts > 3 || cancelled()) break;
+            reset_connection();
+            connection = WinHttpConnect(session, endpoint.host.c_str(), endpoint.port, 0);
+            if (!connection) { ghlog("WSS connect error=" + std::to_string(GetLastError())); continue; }
+            QrWebHandle req{WinHttpOpenRequest(connection, L"GET", L"/cmsocket/", nullptr,
+                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+            if (!req.h || !wss_no_redirect(req.h) ||
+                !WinHttpSetOption(req.h, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) ||
+                !WinHttpSendRequest(req.h, nullptr, 0, nullptr, 0, 0, 0) ||
+                !WinHttpReceiveResponse(req.h, nullptr)) {
+                ghlog("WSS upgrade error=" + std::to_string(GetLastError())); continue;
+            }
+            DWORD status = wss_http_status(req.h);
+            if (status != 101) { ghlog("WSS upgrade status=" + std::to_string(status)); continue; }
+            socket = WinHttpWebSocketCompleteUpgrade(req.h, 0);
+            if (!socket) { ghlog("WSS complete error=" + std::to_string(GetLastError())); continue; }
+            ghlog("WSS connected");
+            return true;
+        }
+        return false;
+    }
+    bool send(const Bytes& data) {
+        if (!socket || data.empty() || data.size() > max_message) return false;
+        DWORD err = WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+            const_cast<uint8_t*>(data.data()), DWORD(data.size()));
+        if (err != NO_ERROR) ghlog("WSS send error=" + std::to_string(err));
+        return err == NO_ERROR;
+    }
+    bool receive(Bytes& out) {
+        if (!socket) return false;
+        out.clear();
+        uint8_t chunk[16384];
+        const DWORD start = GetTickCount();
+        do {
+            DWORD got = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+            DWORD err = WinHttpWebSocketReceive(socket, chunk, sizeof(chunk), &got, &type);
+            if (err != NO_ERROR) { ghlog("WSS receive error=" + std::to_string(err)); return false; }
+            if (type != WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE &&
+                type != WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) {
+                ghlog("WSS non-binary or closed"); return false;
+            }
+            if (got > sizeof(chunk) || got > max_message - out.size()) return false;
+            out.insert(out.end(), chunk, chunk+got);
+            if (type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) return out.size() >= 4;
+            if (cancelled()) return false;
+        } while (GetTickCount() - start < 30000);
+        ghlog("WSS message deadline");
+        return false;
+    }
+};
+
 struct CmClient {
-    SOCKET s=INVALID_SOCKET; uint8_t key[32]={0},hmac[16]={0}; bool secured=false;
+    std::unique_ptr<WssChannel> channel;
+    void close(){ channel.reset(); }
     uint64_t steamid=ANON_STEAMID; int32_t sessionid=0; uint64_t jobid=1;
     std::vector<uint32_t> licenses; bool want_licenses=false;   // captured during token logon
-    bool recv_message(Bytes& out){ uint8_t hd[8]; if(!recv_all(s,hd,8))return false; uint32_t len; memcpy(&len,hd,4); if(memcmp(hd+4,"VT01",4))return false; out.resize(len); return len?recv_all(s,out.data(),len):true; }
-    bool send_message(const Bytes& m){ uint8_t pre[8]; uint32_t len=(uint32_t)m.size(); memcpy(pre,&len,4); memcpy(pre+4,"VT01",4); return send_all(s,pre,8)&&send_all(s,m.data(),m.size()); }
-    bool send_enc(const Bytes& p){ if(!secured)return send_message(p); Bytes e; if(!sym_encrypt_hmac(key,hmac,p,e))return false; return send_message(e); }
-    bool recv_dec(Bytes& p){ Bytes r; if(!recv_message(r))return false; if(!secured){p=std::move(r);return true;} return sym_decrypt_hmac(key,hmac,r,p); }
+    bool send_enc(const Bytes& p){ return channel && channel->send(p); }
+    bool recv_dec(Bytes& p){ return channel && channel->receive(p); }
     Bytes header(uint64_t jid=0xFFFFFFFFFFFFFFFFull,const std::string& method=""){
         // jobid_source is field 10 in this build (confirmed: content-service um() works with 10,
         // dies with 11). The response echoes it back as jobid_target in field 11.
@@ -487,8 +742,8 @@ struct CmClient {
         Bytes dd; pb_str(dd,1,device); pb_u32(dd,2,1);              // device_details: name, platform SteamClient
         Bytes body; pb_str(body,1,device); pb_u32(body,2,1);         // device_friendly_name, platform_type
         pb_bytes(body,3,dd); pb_str(body,4,"Client");                // device_details, website_id
-        Bytes r; int32_t er=2;
-        if(!um("Authentication.BeginAuthSessionViaQR#1",body,r,&er)) return -1;
+        Bytes r; QrWipe wipe{r};
+        int32_t er=qr_https(true,body,r);
         if(er!=1) return er;
         PbReader pr(r.data(),r.size()); uint32_t f,w;
         while(pr.next(f,w)){
@@ -498,7 +753,8 @@ struct CmClient {
             else if(f==4&&w==5){ uint32_t v=0; for(int i=0;i<4&&pr.p<pr.end;i++) v|=(uint32_t)(*pr.p++)<<(8*i); memcpy(&qs.interval,&v,4); }
             else pr.skip(w);
         }
-        return (qs.client_id && !qs.url.empty()) ? 1 : -2;
+        if(!(qs.interval>=1.f && qs.interval<=60.f)) qs.interval=5.f;
+        return (qs.client_id && !qs.request_id.empty() && qs.request_id.size()<=1024 && qr_auth_url(qs.url)) ? 1 : -2;
     }
     // One poll. Follows challenge rotation in place (qs.client_id / qs.url change;
     // rotated reports it). Returns the EResult; token/account are set only once
@@ -506,47 +762,26 @@ struct CmClient {
     int32_t qr_poll(QrSession& qs,bool& remote,bool& rotated,std::string& token,std::string& account){
         remote=false; rotated=false;
         Bytes body; pb_u64(body,1,qs.client_id); pb_bytes(body,2,qs.request_id);
-        Bytes r; int32_t er=2;
-        if(!um("Authentication.PollAuthSessionStatus#1",body,r,&er)) return -1;
+        Bytes r; QrWipe wipe{r}; QrWipe wipe_body{body};
+        int32_t er=qr_https(false,body,r);
+        if(er==1 && r.empty()) return 1;
         if(er!=1) return er;
         PbReader pr(r.data(),r.size()); uint32_t f,w;
         while(pr.next(f,w)){
             if(f==1&&w==0){ uint64_t v=pr.varint(); if(v&&v!=qs.client_id){ qs.client_id=v; rotated=true; } }
             else if(f==2&&w==2){ Bytes b=pr.lendelim(); if(b.size()>1){ qs.url.assign(b.begin(),b.end()); rotated=true; } }
-            else if(f==3&&w==2){ Bytes b=pr.lendelim(); token.assign(b.begin(),b.end()); }   // refresh_token (SECRET)
+            else if(f==3&&w==2){ Bytes b=pr.lendelim(); token.assign(b.begin(),b.end()); if(!b.empty()) SecureZeroMemory(b.data(),b.size()); }   // refresh_token (SECRET)
             else if(f==5&&w==0) remote=pr.varint()!=0;
             else if(f==6&&w==2){ Bytes b=pr.lendelim(); account.assign(b.begin(),b.end()); }
             else pr.skip(w);
         }
-        return 1;
+        return qr_auth_url(qs.url) ? 1 : -2;
     }
     bool connect_and_secure(){
-        WSADATA wsa; WSAStartup(MAKEWORD(2,2),&wsa); Bytes jb;
-        { HINTERNET hS=WinHttpOpen(L"gh",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,0,0,0); HINTERNET hC=WinHttpConnect(hS,L"api.steampowered.com",443,0);
-          HINTERNET hR=WinHttpOpenRequest(hC,L"GET",L"/ISteamDirectory/GetCMList/v1/?cellid=0&format=json",NULL,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE);
-          DWORD sf=SECURITY_FLAG_IGNORE_UNKNOWN_CA|SECURITY_FLAG_IGNORE_CERT_CN_INVALID|SECURITY_FLAG_IGNORE_CERT_DATE_INVALID|SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE; WinHttpSetOption(hR,WINHTTP_OPTION_SECURITY_FLAGS,&sf,sizeof(sf));
-          if(WinHttpSendRequest(hR,0,0,0,0,0,0)&&WinHttpReceiveResponse(hR,NULL)){ DWORD a; do{a=0;WinHttpQueryDataAvailable(hR,&a); if(a){Bytes c(a);DWORD g;WinHttpReadData(hR,c.data(),a,&g);jb.insert(jb.end(),c.begin(),c.begin()+g);}}while(a>0);}
-          WinHttpCloseHandle(hR);WinHttpCloseHandle(hC);WinHttpCloseHandle(hS); }
-        std::string j(jb.begin(),jb.end()); size_t k=j.find("\"serverlist\""); if(k==std::string::npos)return false;
-        size_t br=j.find('[',k),q1=j.find('"',br),q2=j.find('"',q1+1); std::string cm=j.substr(q1+1,q2-q1-1);
-        std::string host=cm.substr(0,cm.find(':')),port=cm.substr(cm.find(':')+1);
-        struct addrinfo hints{},*res=0; hints.ai_family=AF_INET; hints.ai_socktype=SOCK_STREAM;
-        if(getaddrinfo(host.c_str(),port.c_str(),&hints,&res)!=0||!res)return false;
-        s=socket(res->ai_family,res->ai_socktype,res->ai_protocol);
-        if(::connect(s,res->ai_addr,(int)res->ai_addrlen)!=0)return false; freeaddrinfo(res);
-        { DWORD tmo=25000; setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&tmo,sizeof(tmo)); }  // don't block forever past the flood
-        Bytes raw; if(!recv_dec(raw))return false; SteamMsg m; parse_frame(raw.data(),raw.size(),m);
-        if(m.emsg!=EMsg_ChannelEncryptRequest)return false; Bytes challenge(m.body.begin()+8,m.body.end());
-        uint8_t sk[32]; gen_random(sk,32); Bytes oaep(sk,sk+32); oaep.insert(oaep.end(),challenge.begin(),challenge.end());
-        Bytes enc; if(!rsa_oaep_encrypt(oaep,enc))return false; uint32_t crc=(uint32_t)crc32(0,enc.data(),(uInt)enc.size());
-        Bytes body; uint32_t one=1,ks=128,zero=0; body.insert(body.end(),(uint8_t*)&one,(uint8_t*)&one+4); body.insert(body.end(),(uint8_t*)&ks,(uint8_t*)&ks+4);
-        Bytes k128=enc; k128.resize(128,0); body.insert(body.end(),k128.begin(),k128.end());
-        body.insert(body.end(),(uint8_t*)&crc,(uint8_t*)&crc+4); body.insert(body.end(),(uint8_t*)&zero,(uint8_t*)&zero+4);
-        Bytes resp=make_nonproto_hdr(EMsg_ChannelEncryptResponse); resp.insert(resp.end(),body.begin(),body.end());
-        if(!send_message(resp))return false;
-        Bytes r2; if(!recv_dec(r2))return false; SteamMsg m2; parse_frame(r2.data(),r2.size(),m2);
-        uint32_t er=0; memcpy(&er,m2.body.data(),4); if(m2.emsg!=EMsg_ChannelEncryptResult||er!=1)return false;
-        memcpy(key,sk,32); memcpy(hmac,sk,16); secured=true; return true;
+        close();
+        channel = std::make_unique<WssChannel>();
+        if (!channel->open()) { close(); return false; }
+        return true;
     }
     void parse_licenses(const Bytes& body){
         PbReader r(body.data(),body.size()); uint32_t f,w;
@@ -561,7 +796,7 @@ struct CmClient {
             for(auto&m:q){
                 if(m.emsg==EMsg_ClientLogOnResponse){ if(m.steamid)steamid=m.steamid; sessionid=m.sessionid;   // don't clobber our sid with a 0 header
                     PbReader r(m.body.data(),m.body.size()); uint32_t f,w; int32_t er=0; while(r.next(f,w)){if(f==1&&w==0)er=(int32_t)r.varint();else r.skip(w);} logged=true; ok=(er==1);
-                    ghlog("logon-resp er="+std::to_string(er)+" cm.steamid="+std::to_string(m.steamid)+" sess="+std::to_string(m.sessionid)); }
+                    ghlog("logon-resp er="+std::to_string(er)); }
                 else if(m.emsg==EMsg_ClientLicenseList){ parse_licenses(m.body); }
             }
             if(logged){ if(!ok)return false; if(!want_licenses||!licenses.empty())break; if(++after>=60)break; }   // read on for the license list (token login only)
@@ -581,7 +816,8 @@ struct CmClient {
         if(!account.empty()) pb_str(body,50,account); // account_name  <-- the fix
         pb_bool(body,102,true);                      // supports_rate_limit_response
         pb_str(body,108,token);                      // access_token (refresh token)
-        if(!send_enc(build_proto_frame(EMsg_ClientLogon,header(),body)))return false; return await_logon(); }
+        QrWipe wipe_body{body}; Bytes msg=build_proto_frame(EMsg_ClientLogon,header(),body); QrWipe wipe_msg{msg};
+        if(!send_enc(msg))return false; return await_logon(); }
     bool get_depot_key(uint32_t app,uint32_t depot,Bytes& out){
         Bytes body; pb_u32(body,1,depot); pb_u32(body,2,app); if(!send_enc(build_proto_frame(EMsg_ClientGetDepotDecryptionKey,header(jobid++),body)))return false;
         for(int i=0;i<60;i++){ Bytes raw; if(!recv_dec(raw))return false; std::vector<SteamMsg> q; collect(raw.data(),raw.size(),q);
@@ -701,8 +937,8 @@ struct CmClient {
 inline int ListOwnedGames(uint64_t sid,const std::string& token,const std::string& account,std::vector<OwnedGame>& out){
     if(!sid||token.empty())return -10;
     CmClient c; if(!c.connect_and_secure())return -1;
-    if(!c.login_token(sid,token,account)){ if(c.s!=INVALID_SOCKET)closesocket(c.s); return -2; }
-    bool ok=c.list_owned_games(sid,out); closesocket(c.s); return ok?0:-3;
+    if(!c.login_token(sid,token,account)){ c.close(); return -2; }
+    bool ok=c.list_owned_games(sid,out); c.close(); return ok?0:-3;
 }
 
 inline Bytes http_fetch(const std::wstring& host,const std::wstring& path){
@@ -712,7 +948,7 @@ inline Bytes http_fetch(const std::wstring& host,const std::wstring& path){
     WinHttpSetTimeouts(hS,15000,15000,30000,60000);
     HINTERNET hC=WinHttpConnect(hS,host.c_str(),443,0);
     if(hC){ HINTERNET hR=WinHttpOpenRequest(hC,L"GET",path.c_str(),NULL,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE);
-        if(hR){ DWORD sf=SECURITY_FLAG_IGNORE_UNKNOWN_CA|SECURITY_FLAG_IGNORE_CERT_CN_INVALID|SECURITY_FLAG_IGNORE_CERT_DATE_INVALID|SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE; WinHttpSetOption(hR,WINHTTP_OPTION_SECURITY_FLAGS,&sf,sizeof(sf));
+        if(hR){
             DWORD st=0,sl=sizeof(st);
             if(WinHttpSendRequest(hR,0,0,0,0,0,0)&&WinHttpReceiveResponse(hR,NULL)&&
                WinHttpQueryHeaders(hR,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&st,&sl,WINHTTP_NO_HEADER_INDEX)&&
@@ -1068,12 +1304,12 @@ inline int DownloadDepot(uint32_t app,uint32_t depot,uint64_t manifest,const std
     if(!c.connect_and_secure()){ GHDL_CB("error-connect",0,0,0,0); return -1; }
     GHDL_CB("logon",1,0,0,0);
     bool ok = (!token.empty()&&token_sid) ? c.login_token(token_sid,token) : c.login_anon();
-    if(!ok){ GHDL_CB("error-logon",0,0,0,0); closesocket(c.s); return -2; }
-    Bytes depotkey; if(!c.get_depot_key(app,depot,depotkey)||depotkey.size()!=32){ GHDL_CB("error-depotkey",0,0,0,0); closesocket(c.s); return -3; }
-    std::vector<std::string> servers; if(!c.get_content_servers(servers)){ GHDL_CB("error-servers",0,0,0,0); closesocket(c.s); return -4; }
+    if(!ok){ GHDL_CB("error-logon",0,0,0,0); c.close(); return -2; }
+    Bytes depotkey; if(!c.get_depot_key(app,depot,depotkey)||depotkey.size()!=32){ GHDL_CB("error-depotkey",0,0,0,0); c.close(); return -3; }
+    std::vector<std::string> servers; if(!c.get_content_servers(servers)){ GHDL_CB("error-servers",0,0,0,0); c.close(); return -4; }
     #undef GHDL_CB
     int rc=DownloadManifestOn(c,depotkey,servers,app,depot,manifest,outdir,branch,cb,ctx);
-    closesocket(c.s); WSACleanup();
+    c.close();
     return rc;
 }
 
@@ -1098,11 +1334,11 @@ inline int DownloadApp(uint32_t app,const std::wstring& outdir,const std::string
     if(!c.connect_and_secure()){ GHDL_CB("error-connect",0,0,0,0); trace_exe("END rc=-1 connect"); return -1; }
     GHDL_CB("signing in",1,0,0,0);
     bool ok = (!token.empty()&&token_sid) ? c.login_token(token_sid,token,account) : c.login_anon();
-    if(!ok){ GHDL_CB("error-logon",0,0,0,0); closesocket(c.s); trace_exe("END rc=-2 logon"); return -2; }
+    if(!ok){ GHDL_CB("error-logon",0,0,0,0); c.close(); trace_exe("END rc=-2 logon"); return -2; }
     GHDL_CB("finding files",1,0,0,0);
     std::vector<DepotInfo> depots;
-    if(!c.get_app_depots(app,branch,depots)){ GHDL_CB("error-appinfo",0,0,0,0); closesocket(c.s); return -3; }
-    std::vector<std::string> servers; if(!c.get_content_servers(servers)){ GHDL_CB("error-servers",0,0,0,0); closesocket(c.s); return -4; }
+    if(!c.get_app_depots(app,branch,depots)){ GHDL_CB("error-appinfo",0,0,0,0); c.close(); return -3; }
+    std::vector<std::string> servers; if(!c.get_content_servers(servers)){ GHDL_CB("error-servers",0,0,0,0); c.close(); return -4; }
 
     // Pass 1: per-depot key + manifest; build the work list and count chunks.
     struct DW { uint32_t depot; Bytes key; std::vector<FileEntry> files; };
@@ -1143,7 +1379,7 @@ inline int DownloadApp(uint32_t app,const std::wstring& outdir,const std::string
         DW dw; dw.depot=d.depot; dw.key=std::move(key); dw.files=std::move(files); work.push_back(std::move(dw));
         GHDL_CB("finding files",2,0,totalFiles,0);
     }
-    if(work.empty()){ GHDL_CB("error-nodepots",0,0,0,0); closesocket(c.s); trace_exe("END rc=-8 nodepots"); return -8; }
+    if(work.empty()){ GHDL_CB("error-nodepots",0,0,0,0); c.close(); trace_exe("END rc=-8 nodepots"); return -8; }
 
     // Space check before writing anything: the whole app must fit, less what a resume
     // already has on disk, with g_dlReserve left over. Each depot's size is logged.
@@ -1157,7 +1393,7 @@ inline int DownloadApp(uint32_t app,const std::wstring& outdir,const std::string
                    "MB need="+std::to_string(need>>20)+"MB free="+(haveFree?std::to_string(fr.QuadPart>>20)+"MB":std::string("?"))+
                    " reserve="+std::to_string(g_dlReserve>>20)+"MB");
       if(haveFree && need+g_dlReserve>fr.QuadPart){
-          GHDL_CB("storage full",0,0,totalFiles,need); closesocket(c.s); trace_exe("END rc=-9 space"); return -9; } }
+          GHDL_CB("storage full",0,0,totalFiles,need); c.close(); trace_exe("END rc=-9 space"); return -9; } }
 
     // Pass 2: download every chunk across all depots, with a single global counter.
     // Exes first: LocalState quota fills mid-walk (ERROR_DISK_FULL 112) and used to
@@ -1201,7 +1437,7 @@ inline int DownloadApp(uint32_t app,const std::wstring& outdir,const std::string
     }
     if(!disk_full && failures==0) write_install_marker(outdir, app, true);
     GHDL_CB(disk_full?"storage full":(failures?"error-chunks":"done"), disk_full?99:100, nfiles,totalFiles,totbytes);
-    closesocket(c.s); WSACleanup();
+    c.close();
     trace_exe(std::string("END rc=")+std::to_string(failures)+" nfiles="+std::to_string(nfiles)+" nchunks="+std::to_string(nchunks)+" disk_full="+std::to_string(disk_full)+" verify="+std::to_string((int)verify));
     #undef GHDL_CB
     return disk_full ? (failures?failures:1) : failures;
