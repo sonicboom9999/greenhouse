@@ -1,4 +1,4 @@
-name: Build Greenhouse WSS x86
+name: Build Greenhouse x86 AVI
 on:
   workflow_dispatch:
   push:
@@ -47,7 +47,7 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.4').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.5').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -372,6 +372,60 @@ jobs:
               assert not re.search(r'\b(?:c|cm)\.s\b', s), 'Unhandled legacy socket access'
               s = s.replace('c.close(); WSACleanup();', 'c.close();')
               p.write_text(s,encoding='utf-8')
+          # Legacy Video for Windows lifecycle and unsupported-handler result.
+          # No codec is installed: never manufacture an IAVIFile or IAVIStream.
+          p = Path("src/loader/x86/gh_x86_win.h")
+          s = p.read_text(encoding="utf-8")
+          s = replace_one(s, "struct BedState {\n", "struct BedState {\n    uint32_t avi_init_refs = 0; // lifetime of this guest only\n")
+          p.write_text(s, encoding="utf-8")
+          p = Path("src/loader/x86/gh_x86_beds.h")
+          s = p.read_text(encoding="utf-8")
+          avi_beds = r"""
+              // -- Video for Windows: AVIFile family -----------------------------------
+              // AVIFileInit/Exit manage the library lifetime and return void. There is
+              // no registered AVI COM handler in this runtime. Allow the lifecycle,
+              // but report REGDB_E_CLASSNOTREG on any file/stream-open request; optional
+              // video can then fall back without inventing a successful handle.
+              GH_X86_BED(R, "avifil32.dll", "AVIFileInit", 0,
+                  [](Machine& m, const uint32_t*) -> uint64_t {
+                      if (m.bed.avi_init_refs == 0)
+                          log("X86 AVIFileInit: no AVI handler installed");
+                      if (m.bed.avi_init_refs != 0xffffffffu) ++m.bed.avi_init_refs;
+                      return 0;
+                  });
+              GH_X86_BED(R, "avifil32.dll", "AVIFileExit", 0,
+                  [](Machine& m, const uint32_t*) -> uint64_t {
+                      if (m.bed.avi_init_refs) --m.bed.avi_init_refs;
+                      return 0;
+                  });
+              // Both open forms receive a pointer to a 4-byte guest interface pointer
+              // as argument zero. Never write a host-sized pointer through that slot.
+              auto avi_no_handler = [](Machine& m, const uint32_t* a) -> uint64_t {
+                  if (!a[0]) return 0x80004003u; // E_POINTER
+                  auto* out = m.cpu.ptr(a[0], 4);
+                  if (!out) return 0x80004003u;
+                  MEMORY_BASIC_INFORMATION info{};
+                  if (!VirtualQuery(out, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+                      (info.Protect & PAGE_GUARD)) return 0x80004003u;
+                  const DWORD protect = info.Protect & 0xffu;
+                  if (protect != PAGE_READWRITE && protect != PAGE_WRITECOPY &&
+                      protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY)
+                      return 0x80004003u;
+                  const uintptr_t offset = (uintptr_t)out - (uintptr_t)info.BaseAddress;
+                  if (offset > info.RegionSize || info.RegionSize - offset < 4)
+                      return 0x80004003u;
+                  std::memset(out, 0, 4);
+                  log_capped("avi_no_handler", "X86 AVI open: no registered AVI handler");
+                  return 0x80040154u; // REGDB_E_CLASSNOTREG, documented AVIFileOpen result
+              };
+              GH_X86_BED(R, "avifil32.dll", "AVIFileOpenA", 16, avi_no_handler);
+              GH_X86_BED(R, "avifil32.dll", "AVIFileOpenW", 16, avi_no_handler);
+              GH_X86_BED(R, "avifil32.dll", "AVIStreamOpenFromFileA", 24, avi_no_handler);
+              GH_X86_BED(R, "avifil32.dll", "AVIStreamOpenFromFileW", 24, avi_no_handler);
+
+          """
+          s = replace_one(s, "inline void RegisterSourceGapBeds(ThunkRegistry& R)\n{\n", "inline void RegisterSourceGapBeds(ThunkRegistry& R)\n{\n" + avi_beds)
+          p.write_text(s, encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Find or fetch WDK headers
@@ -491,9 +545,9 @@ jobs:
       - name: Sign repository and app
         shell: pwsh
         run: |
-          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.3 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
+          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.4 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 4 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 5 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -510,6 +564,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-x86
+          name: Greenhouse-Fork-x86-AVI
           path: dist/
           if-no-files-found: error
