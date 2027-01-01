@@ -1,4 +1,4 @@
-name: Build Greenhouse Source compatibility
+name: Build Greenhouse guest exit containment
 on:
   workflow_dispatch:
   push:
@@ -47,7 +47,7 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.6').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.7').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -439,9 +439,19 @@ jobs:
           s = replace_one(s, "inline void RegisterSourceGapBeds(ThunkRegistry& R)\n{\n",
               source_helpers + "inline void RegisterSourceGapBeds(ThunkRegistry& R)\n{\n" + source_beds)
           p.write_text(s, encoding="utf-8")
+          # Contain guest self-termination in both x86 execution paths.
+          p = Path("src/loader/x86/gh_x86_beds.h")
+          s = p.read_text(encoding="utf-8")
+          s = replace_one(s, '    // -- process/environment ---------------------------------------------\n', '    // -- process/environment ---------------------------------------------\n' + '    // A guest\'s pseudo-process refers to its own session, not this launcher.\n    // Never forward termination of host or arbitrary process handles.\n    GH_X86_BED(R, "kernel32.dll", "TerminateProcess", 8,\n        [](Machine& m, const uint32_t* a) -> uint64_t {\n            if (a[0] != 0xFFFFFFFFu) {\n                SetLastError(ERROR_ACCESS_DENIED);\n                return 0;\n            }\n            log("X86 guest TerminateProcess(" + hex(a[1]) + ") -- guest session only");\n            m.exit_code = a[1];\n            m.exit_requested = true;\n            return 1;\n        });\n\n')
+          p.write_text(s, encoding="utf-8")
+          # Fail closed even if a future registration order changes.
+          p = Path("src/loader/x86/gh_x86_beds_gen.h")
+          s = p.read_text(encoding="utf-8")
+          s = replace_one(s, '    GH_X86_FWD_DYN(R, "kernel32.dll", TerminateProcess);', '    // TerminateProcess is handled by the session-scoped standard bed.')
+          p.write_text(s, encoding="utf-8")
           # Include the exact title profile in the app so no manual folder is needed.
           (stage/"guest/titles").mkdir(parents=True, exist_ok=True)
-          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.6",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
+          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.7",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Find or fetch WDK headers
@@ -563,7 +573,7 @@ jobs:
         run: |
           python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.4 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 6 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 7 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -580,6 +590,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-Source
+          name: Greenhouse-Fork-ExitSafe
           path: dist/
           if-no-files-found: error
