@@ -1,4 +1,4 @@
-name: Build Greenhouse guest exit containment
+name: Build Greenhouse profile restoration
 on:
   workflow_dispatch:
   push:
@@ -47,7 +47,7 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.7').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.8').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -449,9 +449,28 @@ jobs:
           s = p.read_text(encoding="utf-8")
           s = replace_one(s, '    GH_X86_FWD_DYN(R, "kernel32.dll", TerminateProcess);', '    // TerminateProcess is handled by the session-scoped standard bed.')
           p.write_text(s, encoding="utf-8")
+          # Restore upstream graphics/input/launch profiles without enabling
+          # the fixed-answer 32-bit Steam bridge or disabling browser sandboxing.
+          import json
+          title_dir = stage/"guest/titles"
+          title_dir.mkdir(parents=True, exist_ok=True)
+          profiles = ("cheeserolling", "hl2", "portal", "lethalcompany", "repo",
+                      "scratchcreek", "ghostoftsushima", "spider-man")
+          for ident in profiles:
+              source = Path("corpus/titles")/(ident + ".ghtitle.json")
+              raw = source.read_text(encoding="utf-8")
+              title = json.loads(raw)
+              assert title["schema"] == "greenhouse.title/1" and title["id"] == ident
+              assert "gh_x86_steam" not in raw and "--no-sandbox" not in raw
+              shutil.copyfile(source, title_dir/source.name)
+          # Keep the existing upstream compatibility dataset unchanged. Its results
+          # refer to the upstream versions, not testing of this fork. Include a
+          # reference copy alongside the artifact as well.
+          shutil.copyfile("corpus/compat/compat.json", "dist/upstream-compatibility.json")
+          print("Staged", len(profiles), "upstream title profiles, plus the existing L4D profile.")
           # Include the exact title profile in the app so no manual folder is needed.
           (stage/"guest/titles").mkdir(parents=True, exist_ok=True)
-          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.7",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
+          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.8",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Find or fetch WDK headers
@@ -573,7 +592,7 @@ jobs:
         run: |
           python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.4 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 7 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 8 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -590,6 +609,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-ExitSafe
+          name: Greenhouse-Fork-Profiles
           path: dist/
           if-no-files-found: error
