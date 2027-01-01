@@ -1,4 +1,4 @@
-name: Build Greenhouse original runtime helpers
+name: Build Greenhouse verified Steam runtime
 on:
   workflow_dispatch:
   push:
@@ -47,7 +47,7 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.9').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.10').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -449,6 +449,34 @@ jobs:
           s = p.read_text(encoding="utf-8")
           s = replace_one(s, '    GH_X86_FWD_DYN(R, "kernel32.dll", TerminateProcess);', '    // TerminateProcess is handled by the session-scoped standard bed.')
           p.write_text(s, encoding="utf-8")
+          # Keep the signed library/download addon installed. The separate data-only
+          # package contains only a recipe for Valve's unmodified three x64 DLLs.
+          # It is NOT a live session or a substitute for a successful SteamAPI_Init.
+          p = Path("src/loader/launcher_ui.h")
+          src = p.read_text(encoding="utf-8")
+          src = replace_one(src, 'if (p.id != "steam-runtime" || p.files.empty()) continue;',
+                           'if (p.id != "steam-client-runtime64" || p.files.empty()) continue;')
+          src = replace_one(src, 'if (h != pin.sha256 && !(pin.sha256Alt && h == pin.sha256Alt)) {',
+                           'if (h != (pin.sha256Alt ? pin.sha256Alt : pin.sha256)) {')
+          src = replace_one(src, 'if (_wcsicmp(base.c_str(), pin.name) == 0) {',
+                           'if (!pin.opt && _wcsicmp(base.c_str(), pin.name) == 0) {')
+          p.write_text(src, encoding="utf-8")
+
+          # Derive a separate vendor-only recipe from upstream. Do not include
+          # steam.exe, patched binaries, replacement Steam APIs, or credentials.
+          import json
+          spec = json.loads(Path("corpus/addons/steam-runtime/vendor.json").read_text(encoding="utf-8"))
+          assert spec["schema"] == "greenhouse.vendor/1"
+          expect = {"steamclient64.dll", "tier0_s64.dll", "vstdlib_s64.dll"}
+          assert spec["source"]["url"].startswith("https://client-update.steamstatic.com/")
+          files = [f for f in spec["files"] if f["entry"] in expect]
+          assert {f["entry"] for f in files} == expect and all(set(f) == {"entry"} for f in files)
+          spec["id"] = "steam-client-runtime64"
+          spec["name"] = "Steam client runtime (64-bit)"
+          spec["notes"] = "Unmodified Valve runtime from the pinned vendor archive; no Steam login or entitlement emulation."
+          spec["provides"] = ["runtime:steamclient64"]
+          spec["files"] = files
+          Path("steam-client-runtime64.vendor.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
           # Restore upstream graphics/input/launch profiles without enabling
           # the fixed-answer 32-bit Steam bridge or disabling browser sandboxing.
           import json
@@ -470,7 +498,7 @@ jobs:
           print("Staged", len(profiles), "upstream title profiles, plus the existing L4D profile.")
           # Include the exact title profile in the app so no manual folder is needed.
           (stage/"guest/titles").mkdir(parents=True, exist_ok=True)
-          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.9",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
+          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.10",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Find or fetch WDK headers
@@ -628,14 +656,40 @@ jobs:
           "%WindowsSdkVerBinPath%x64\makepri.exe" createconfig /cf "%CD%\pri.xml" /dq en-US /o || exit /b 1
           "%WindowsSdkVerBinPath%x64\makepri.exe" new /pr "%CD%\stage" /cf "%CD%\pri.xml" /of "%CD%\stage\resources.pri" /o || exit /b 1
           "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /o /h SHA256 /d stage /p dist\GreenhouseFork.msix || exit /b 1
+      - name: Generate verified Valve runtime recipe (no proprietary binaries published)
+        shell: pwsh
+        run: |
+          python toolchain/ghpkg.py vendor --repo dist/repo --version 1.0.0.0 --min-loader 0.0.1009.10 steam-client-runtime64.vendor.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @'
+          from pathlib import Path
+          import json
+          directory = Path("dist/repo/packages/steam-client-runtime64/1.0.0.0")
+          manifest = json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
+          # Compare signed-recipe output to the loader's existing pristine pins.
+          expected = {
+              "steamclient64.dll": "71b391fe9f3e2006cbc81a5c75eef3eb4186012deabfdb2c8b7e8d4850ecf640",
+              "tier0_s64.dll": "af89cb6e94b20a5660d8f33427460fcd3b5e43e16b13372321d09cebab1288b8",
+              "vstdlib_s64.dll": "9bb287b195f0a246f68ea462371178d9a2ebc23b03df295606ef189910aee2d2",
+          }
+          assert {item["path"] for item in manifest["files"]} == set(expected)
+          for item in manifest["files"]:
+              assert item["sha256"] == expected[item["path"]] == item["from"]["sha256"]
+              assert not item["from"].get("patches")
+              assert item["from"]["url"].startswith("https://client-update.steamstatic.com/")
+          assert list(directory.iterdir()) == [directory/"manifest.json"]
+          assert not any(p.name.lower() in expected for p in Path("stage").rglob("*"))
+          print("Verified three vendor-only file recipes; no Valve binary staged or published.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Sign repository and app
         shell: pwsh
         run: |
           python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.4 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 9 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 10 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
+          python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc --fetch
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=GreenhouseFork" -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}") -CertStoreLocation "Cert:\CurrentUser\My"
           $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
@@ -650,6 +704,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-Runtime-Helpers
+          name: Greenhouse-Fork-Verified-Steam-Runtime
           path: dist/
           if-no-files-found: error
