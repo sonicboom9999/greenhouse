@@ -1,4 +1,4 @@
-name: Build Greenhouse profile restoration
+name: Build Greenhouse original runtime helpers
 on:
   workflow_dispatch:
   push:
@@ -47,7 +47,7 @@ jobs:
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.8').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.Fork"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('0.0.956.0', '0.0.1009.9').replace('Greenhouse Launcher', 'Greenhouse Fork').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '8a633bfc-e524-4c09-8557-7737176aa2c6')
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -470,7 +470,7 @@ jobs:
           print("Staged", len(profiles), "upstream title profiles, plus the existing L4D profile.")
           # Include the exact title profile in the app so no manual folder is needed.
           (stage/"guest/titles").mkdir(parents=True, exist_ok=True)
-          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.8",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
+          (stage/"guest/titles/left4dead.ghtitle.json").write_text('{\n  "schema": "greenhouse.title/1",\n  "id": "left4dead",\n  "name": "Left 4 Dead",\n  "match": {\n    "exe": "left4dead.exe",\n    "launch": "left4dead.exe",\n    "steamAppId": 500\n  },\n  "requires": {\n    "loader": "0.0.1009.9",\n    "services": [\n      "steam-runtime"\n    ]\n  },\n  "args": "-novid",\n  "input": "builtin-wasd",\n  "knobs": {\n    "gh_x86_native": 1,\n    "gh_dsound": 1,\n    "gh_x86_first_calls": 1\n  }\n}\n', encoding="utf-8")
           '@ | python -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Find or fetch WDK headers
@@ -490,6 +490,47 @@ jobs:
         run: |
           for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
           clang-cl /std:c++20 /EHsc /MT /O2 /bigobj /wd4996 /clang:-Wno-deprecated-declarations /DGH_LAUNCHER /DGH_X86_GUEST /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"%GH_WDK%" /Icorpus/vendor/qrcodegen src/loader/guest_loader.cpp corpus/vendor/qrcodegen/qrcodegen.c /Fe:stage/p0_spike_host.exe /link WindowsApp.lib d3d11.lib d3d12.lib dxgi.lib ws2_32.lib d2d1.lib dwrite.lib gdi32.lib user32.lib windowscodecs.lib winhttp.lib bcrypt.lib /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /APPCONTAINER || exit /b 1
+      - name: Build original x64 Unity and TLS compatibility helpers
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          if not exist stage\guest mkdir stage\guest
+          if not exist helper-build mkdir helper-build
+          clang-cl --target=x86_64-pc-windows-msvc /std:c++20 /EHsc /MT /O2 /LD /Fo:helper-build\opengl32.obj corpus/shims/opengl32_stub.cpp /Fe:stage/guest/opengl32.dll /link kernel32.lib /DLL /ENTRY:_DllMainCRTStartup /IMPLIB:helper-build\opengl32.lib || exit /b 1
+          clang-cl --target=x86_64-pc-windows-msvc /std:c++20 /EHsc /MT /O2 /LD /Fo:helper-build\ghwmm.obj corpus/shims/ghwmm.cpp /Fe:stage/guest/ghwmm.dll /link kernel32.lib /DLL /ENTRY:_DllMainCRTStartup /IMPLIB:helper-build\ghwmm.lib || exit /b 1
+          for /L %%N in (0,1,15) do (
+            clang-cl --target=x86_64-pc-windows-msvc /std:c++20 /EHsc /MT /O2 /LD /Fo:helper-build\ghtls%%N.obj corpus/shims/ghtls.cpp /Fe:stage/guest/ghtls%%N.dll /link kernel32.lib /DLL /ENTRY:_DllMainCRTStartup /IMPLIB:helper-build\ghtls%%N.lib || exit /b 1
+          )
+          for %%E in (stage\guest\*.exp stage\guest\*.lib) do if exist "%%E" del "%%E"
+      - name: Verify original helper DLL packaging
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import struct
+
+          base = Path("stage/guest")
+          expected = ["opengl32.dll", "ghwmm.dll"] + [f"ghtls{i}.dll" for i in range(16)]
+          for name in expected:
+              p = base/name
+              assert p.is_file(), f"Missing required compatibility helper: {name}"
+              data = p.read_bytes()
+              assert data[:2] == b"MZ", name
+              pe = struct.unpack_from("<I", data, 0x3c)[0]
+              assert data[pe:pe+4] == b"PE\0\0", name
+              machine, _, _, _, _, opt_size, flags = struct.unpack_from("<HHIIIHH", data, pe+4)
+              opt = pe+24
+              assert machine == 0x8664 and flags & 0x2000 and opt_size >= 240, f"Not x64 DLL: {name}"
+              assert struct.unpack_from("<H", data, opt)[0] == 0x20b, name
+              assert struct.unpack_from("<I", data, opt+112)[0] != 0, f"No export directory: {name}"
+              if name.startswith("ghtls"):
+                  tls_rva, tls_bytes = struct.unpack_from("<II", data, opt+112+9*8)
+                  assert tls_rva and tls_bytes >= 40, f"No x64 TLS directory: {name}"
+          assert len(list(base.glob("ghtls*.dll"))) == 16
+          assert not list(base.glob("*.exp")) and not list(base.glob("*.lib"))
+          print(f"Verified all {len(expected)} original x64 helper DLLs, including sixteen TLS directories.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build open-source 32-bit guest system libraries
         shell: pwsh
         run: |
@@ -592,7 +633,7 @@ jobs:
         run: |
           python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.4 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 8 --key "$env:RUNNER_TEMP/gh-fork.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 9 --key "$env:RUNNER_TEMP/gh-fork.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -609,6 +650,6 @@ jobs:
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Fork-Profiles
+          name: Greenhouse-Fork-Runtime-Helpers
           path: dist/
           if-no-files-found: error
