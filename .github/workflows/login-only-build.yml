@@ -53,14 +53,21 @@ jobs:
           replace_one(p, "CoreApplication::Run(App());", "CoreApplication::Run(winrt::make<App>().as<IFrameworkViewSource>());")
           replace_one(p, 'Diag("STAGE=entered_main");', r'CreateDirectoryW(L"D:\\DevelopmentFiles\\gh_login_test",nullptr);'+'\n    Diag("STAGE=entered_main");')
           replace_one(Path("src/loader/gh_site.h"), '#define GH_SITE_URL "https://playgreenhouse.app"', '#define GH_SITE_URL ""')
+          # The original experimental client tracing proxy could substitute pipe,
+          # user and app-id answers. Keep the actual Steam runtime calls unchanged.
+          replace_one(p, 'static bool GhSciOn(){ static const unsigned v = GhCfgNumZ(L"gh_sc_trace.txt", "GH_SC_TRACE", 1); return v != 2; }',
+                      'static bool GhSciOn(){ return false; }')
+          replace_one(p, 'static bool GhScBridgeOn(){ static const unsigned v = GhCfgNumZ(L"gh_sc_bridge.txt", "GH_SC_BRIDGE", 1); return v != 2; }',
+                      'static bool GhScBridgeOn(){ return false; }')
+
 
           stage = Path("stage")
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
           assert 'Name="Greenhouse.Launcher"' in manifest and 'Publisher="CN=Greenhouse"' in manifest
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.LoginTest"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('Version="0.0.956.0"', 'Version="0.0.1009.11"').replace('Greenhouse Launcher', 'Greenhouse Login Test').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '6f88ef37-1f33-4d43-9de4-a9d1bc49ac72')
-          assert 'Version="0.0.1009.11"' in manifest
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.LoginTest"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('Version="0.0.956.0"', 'Version="0.0.1009.12"').replace('Greenhouse Launcher', 'Greenhouse Login Test').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '6f88ef37-1f33-4d43-9de4-a9d1bc49ac72')
+          assert 'Version="0.0.1009.12"' in manifest
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -251,6 +258,113 @@ jobs:
           git clone --depth 1 --branch v1.3.1 https://github.com/madler/zlib.git _zlib || exit /b 1
           clang-cl /std:c++20 /EHsc /MT /O2 /LD /I_zlib /Icorpus/downloader /Icorpus/downloader/vendor /Icorpus/vendor/qrcodegen corpus/addons/steam/steam_addon.cpp corpus/downloader/vendor/zstddeclib.c corpus/downloader/vendor/LzmaDec.c corpus/vendor/qrcodegen/qrcodegen.c _zlib/adler32.c _zlib/crc32.c _zlib/inflate.c _zlib/inftrees.c _zlib/inffast.c _zlib/zutil.c /Fe:addon.dll /link kernel32.lib winhttp.lib ws2_32.lib bcrypt.lib || exit /b 1
           copy _zlib\LICENSE dist\zlib-LICENSE.txt
+      - name: Restore original Microsoft runtime and shader compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1)
+          if (!$vs) { throw "Visual Studio installation not found" }
+          $crtNames = @('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll')
+          $crt = $null
+          $versions = @(Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+(\.\d+)?$' | Sort-Object { [version]$_.Name } -Descending)
+          foreach ($v in $versions) {
+            if ([version]$v.Name -lt [version]'14.40') { continue }
+            $candidate = Join-Path $v.FullName 'x64\Microsoft.VC143.CRT'
+            $missing = @($crtNames | Where-Object { !(Test-Path -LiteralPath (Join-Path $candidate $_) -PathType Leaf) })
+            if ($missing.Count -eq 0) { $crt = $candidate; break }
+          }
+          if (!$crt) { throw "No complete Visual C++ x64 redistributable >= 14.40 in Visual Studio" }
+          # Use one coherent signed redistributable set in both original loader directories.
+          foreach ($dir in @('stage/guest/vcrt','stage/guest/vcrt14','stage/guest/dxc')) {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+          }
+          foreach ($name in $crtNames) {
+            $source = Join-Path $crt $name
+            $sig = Get-AuthenticodeSignature -LiteralPath $source
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+              throw "Unverified Microsoft runtime: $name"
+            }
+            $version = (Get-Item -LiteralPath $source).VersionInfo
+            if ($version.FileMajorPart -ne 14 -or $version.FileMinorPart -lt 40) { throw "Runtime too old: $name" }
+            Copy-Item -LiteralPath $source -Destination "stage/guest/vcrt/$name"
+            Copy-Item -LiteralPath $source -Destination "stage/guest/vcrt14/$name"
+          }
+          foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+            Copy-Item -LiteralPath (Join-Path $crt $name) -Destination "stage/guest/dxc/$name"
+          }
+          # Upstream DXC release (immutable tag); require the GitHub-published asset digest.
+          $tag = 'v1.9.2607'
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/tags/$tag" -Headers @{'Accept'='application/vnd.github+json';'User-Agent'='Greenhouse-build'}
+          if ($release.tag_name -ne $tag -or !$release.immutable -or $release.draft -or $release.prerelease) { throw "Unexpected DXC release" }
+          $assets = @($release.assets | Where-Object { $_.name -match '^dxc_\d{4}_\d{2}_\d{2}\.zip$' })
+          if ($assets.Count -ne 1) { throw "Expected one official Windows DXC zip" }
+          $asset = $assets[0]
+          $expectedUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$tag/$($asset.name)"
+          if ($asset.browser_download_url -ne $expectedUrl -or $asset.digest -notmatch '^sha256:[a-fA-F0-9]{64}$') { throw "Missing or invalid DXC release digest" }
+          $archive = Join-Path $env:RUNNER_TEMP 'gh-dxc.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'gh-dxc'
+          Invoke-WebRequest -Uri $expectedUrl -OutFile $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $asset.digest.Substring(7).ToLowerInvariant() -or (Get-Item -LiteralPath $archive).Length -ne $asset.size) { throw "DXC archive hash or size mismatch" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract
+          $bin = Join-Path $extract 'bin/x64'
+          foreach ($name in @('dxcompiler.dll','dxil.dll','dxc.exe')) {
+            if (!(Test-Path -LiteralPath (Join-Path $bin $name) -PathType Leaf)) { throw "Missing DXC release file: $name" }
+          }
+          Copy-Item -LiteralPath (Join-Path $bin 'dxcompiler.dll') -Destination 'stage/guest/dxc/dxcompiler.dll'
+          # These two license texts are required by upstream's packaging rules.
+          foreach ($name in @('LICENSE-LLVM.txt','LICENCE-MIT.txt')) {
+            $licenseNames = if ($name -eq 'LICENCE-MIT.txt') { @('LICENCE-MIT.txt','LICENSE-MIT.txt') } else { @($name) }
+            $matches = @(Get-ChildItem -LiteralPath $extract -Recurse -File | Where-Object { $_.Name -in $licenseNames })
+            if ($matches.Count -ne 1) { throw "Expected exactly one DXC license: $name" }
+            Copy-Item -LiteralPath $matches[0].FullName -Destination "stage/guest/dxc/$name"
+          }
+          # Desktop build-runner smoke test: compile an original tiny shader to prove DXC works.
+          # No game content or Valve binaries are staged by this step.
+          $smoke = Join-Path $env:RUNNER_TEMP 'gh-smoke.hlsl'
+          $dxil = Join-Path $env:RUNNER_TEMP 'gh-smoke.dxil'
+          'float4 main() : SV_Target { return float4(0.25,0.5,0.75,1); }' | Set-Content -LiteralPath $smoke -Encoding ascii
+          & (Join-Path $bin 'dxc.exe') -T ps_6_0 -E main -Fo $dxil $smoke
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $dxil -PathType Leaf) -or (Get-Item -LiteralPath $dxil).Length -lt 32) { throw "DXC desktop smoke test failed" }
+          $env:GH_DXC_ARCHIVE_SHA256 = $hash
+          @'
+          from pathlib import Path
+          import hashlib
+          import json
+          import os
+          import struct
+
+          root = Path("stage/guest")
+          crt = ("msvcp140.dll","msvcp140_1.dll","msvcp140_2.dll",
+                 "msvcp140_atomic_wait.dll","msvcp140_codecvt_ids.dll",
+                 "vcruntime140.dll","vcruntime140_1.dll")
+          expected = [root/d/n for d in ("vcrt","vcrt14") for n in crt]
+          expected += [root/"dxc"/n for n in ("dxcompiler.dll","msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll")]
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          for p in expected:
+              b = p.read_bytes()
+              assert len(b) >= 512 and b[:2] == b"MZ", str(p)
+              pe = struct.unpack_from("<I", b, 0x3c)[0]
+              assert pe + 26 <= len(b) and b[pe:pe+4] == b"PE\0\0", str(p)
+              machine, _, _, _, _, optlen, flags = struct.unpack_from("<HHIIIHH", b, pe+4)
+              assert machine == 0x8664 and flags & 0x2000 and optlen >= 240, str(p)
+              assert struct.unpack_from("<H", b, pe+24)[0] == 0x20b, str(p)
+          for n in crt:
+              assert digest(root/"vcrt"/n) == digest(root/"vcrt14"/n), n
+          for n in ("msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll"):
+              assert digest(root/"dxc"/n) == digest(root/"vcrt"/n), n
+          for n in ("LICENSE-LLVM.txt","LICENCE-MIT.txt"):
+              assert (root/"dxc"/n).stat().st_size > 100, n
+          report = {"dxc_release": "v1.9.2607",
+                    "archive_sha256": os.environ["GH_DXC_ARCHIVE_SHA256"],
+                    "desktop_shader_smoke_test": "passed",
+                    "files": {str(p.relative_to(Path("stage"))).replace("\\","/"): digest(p) for p in expected}}
+          Path("dist/runtime-verification.json").write_text(json.dumps(report, indent=2),encoding="utf-8")
+          print(f"Verified {len(expected)} x64 DLL copies, identical CRT sets, two licenses, and a successful desktop shader compile.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Create Xbox MSIX
         shell: cmd
         run: |
@@ -258,10 +372,31 @@ jobs:
           "%WindowsSdkVerBinPath%x64\makepri.exe" createconfig /cf "%CD%\pri.xml" /dq en-US /o || exit /b 1
           "%WindowsSdkVerBinPath%x64\makepri.exe" new /pr "%CD%\stage" /cf "%CD%\pri.xml" /of "%CD%\stage\resources.pri" /o || exit /b 1
           "%WindowsSdkVerBinPath%x64\makeappx.exe" pack /o /h SHA256 /d stage /p dist\GreenhouseLoginTest.msix || exit /b 1
+      - name: Verify runtime survived MSIX packing
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import json
+          from pathlib import Path
+          from zipfile import ZipFile
+          report = json.loads(Path("dist/runtime-verification.json").read_text())
+          with ZipFile("dist/GreenhouseLoginTest.msix") as package:
+              names = {n.replace("\\","/").lower():n for n in package.namelist()}
+              for name, sha in report["files"].items():
+                  entry = names.get(name.lower())
+                  assert entry, f"MSIX missing {name}"
+                  assert hashlib.sha256(package.read(entry)).hexdigest() == sha, name
+              for name in ("guest/dxc/license-llvm.txt","guest/dxc/licence-mit.txt"):
+                  assert name in names, name
+              assert not any(n.rsplit("/",1)[-1] in ("steamclient64.dll","tier0_s64.dll","vstdlib_s64.dll","steam.exe") for n in names)
+          print("MSIX contains the expected runtime and license files; no Valve binaries.")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Generate verified Valve runtime recipe (no proprietary binaries published)
         shell: pwsh
         run: |
-          python toolchain/ghpkg.py vendor --repo dist/repo --version 1.0.0.0 --min-loader 0.0.1009.11 steam-client-runtime64.vendor.json
+          python toolchain/ghpkg.py vendor --repo dist/repo --version 1.0.0.0 --min-loader 0.0.1009.12 steam-client-runtime64.vendor.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @'
           from pathlib import Path
@@ -287,9 +422,9 @@ jobs:
       - name: Sign repository and app
         shell: pwsh
         run: |
-          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.5 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
+          python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.6 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 1 --key "$env:RUNNER_TEMP/gh-login-test.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 2 --key "$env:RUNNER_TEMP/gh-login-test.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc --fetch
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
