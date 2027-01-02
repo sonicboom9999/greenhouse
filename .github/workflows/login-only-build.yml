@@ -61,13 +61,24 @@ jobs:
                       'static bool GhScBridgeOn(){ return false; }')
 
 
+          # Native session preflight, not a replacement Steam API. Preserve the upstream
+          # client export and all authentication/ownership results; do not ship the old
+          # fixed-answer steam_api64 shim. This build targets native session diagnosis.
+          Path("src/loader/gh_native_session_probe.h").write_text('#pragma once\n// Read real public client results; never borrow, fabricate, or alter a handle.\n// These signatures are the public interface already used in the project\'s\n// native client probe. No SDK headers or proprietary binary data are needed.\nnamespace ghnative {\nusing Factory = void* (*)(const char*, int*);\nenum class Stage { unavailable, factory, interface_ready, pipe_created,\n                   user_connected, user_interface, logon_checked };\nstruct Result {\n    Stage stage = Stage::unavailable;\n    void* client = nullptr;\n    int pipe = 0, user = 0;\n    bool loggedOn = false, userReleased = false, pipeReleased = false;\n};\ninline void Run(Factory factory, Result& r) {\n    if (!factory) return;\n    r.stage = Stage::factory;\n    int rc = 0;\n    r.client = factory("SteamClient017", &rc);\n    if (!r.client) return;\n    r.stage = Stage::interface_ready;\n    auto vt = *static_cast<void***>(r.client);\n    if (!vt || !vt[0] || !vt[1] || !vt[2] || !vt[4] || !vt[5]) return;\n    r.pipe = reinterpret_cast<int(*)(void*)>(vt[0])(r.client);\n    if (r.pipe <= 0) return;\n    r.stage = Stage::pipe_created;\n    r.user = reinterpret_cast<int(*)(void*,int)>(vt[2])(r.client,r.pipe);\n    if (r.user <= 0) return;\n    r.stage = Stage::user_connected;\n    auto u = reinterpret_cast<void*(*)(void*,int,int,const char*)>(vt[5])(\n        r.client,r.user,r.pipe,"SteamUser019");\n    if (!u) return;\n    r.stage = Stage::user_interface;\n    auto uv = *static_cast<void***>(u);\n    if (!uv || !uv[1]) return;\n    r.loggedOn = reinterpret_cast<bool(*)(void*)>(uv[1])(u);\n    r.stage = Stage::logon_checked;\n}\n// Only release the fresh positive handles returned by the native APIs in Run.\n// Keep user and pipe cleanup separate so the SEH caller can attempt both.\ninline void ReleaseUser(Result& r) {\n    if (!r.client || r.user <= 0 || r.pipe <= 0) return;\n    auto vt = *static_cast<void***>(r.client);\n    if (!vt || !vt[4]) return;\n    reinterpret_cast<void(*)(void*,int,int)>(vt[4])(r.client,r.pipe,r.user);\n    r.userReleased = true; r.user = 0;\n}\ninline void ReleasePipe(Result& r) {\n    if (!r.client || r.pipe <= 0) return;\n    auto vt = *static_cast<void***>(r.client);\n    if (!vt || !vt[1]) return;\n    r.pipeReleased = reinterpret_cast<bool(*)(void*,int)>(vt[1])(r.client,r.pipe);\n    r.pipe = 0;\n}\ninline const char* Describe(Stage s) {\n    switch(s) {\n    case Stage::unavailable: return "no-export";\n    case Stage::factory: return "no-client-interface";\n    case Stage::interface_ready: return "no-pipe";\n    case Stage::pipe_created: return "no-global-user";\n    case Stage::user_connected: return "no-user-interface";\n    case Stage::user_interface: return "no-logon-query";\n    case Stage::logon_checked: return "logon-checked";\n    }\n    return "unknown";\n}\n}\n',encoding="utf-8")
+          Path("tests/native").mkdir(parents=True,exist_ok=True)
+          Path("tests/native/test_session_probe.cpp").write_text('#include "../../src/loader/gh_native_session_probe.h"\n#include <cassert>\n#include <cstring>\n#include <cstdio>\nusing namespace ghnative;\nstatic void* cv[6] = {}, *uv[2] = {};\nstruct Obj { void** v; } client{cv}, user{uv};\nstatic int mode=0, releaseU=0, releaseP=0;\nstatic int pipe(void*) { return mode==1 ? 0 : 19; }\nstatic bool releasePipe(void*,int p) { assert(p==19); ++releaseP; return true; }\nstatic int connectUser(void*,int p) { assert(p==19); return mode==2 ? 0 : mode==6 ? -1 : 23; }\nstatic void releaseUser(void*,int p,int u) {assert(p==19 && u==23); ++releaseU;}\nstatic void* getUser(void*,int u,int p,const char* version) {\n    assert(p==19 && u==23 && !std::strcmp(version,"SteamUser019"));\n    return mode==3 ? nullptr : &user;\n}\nstatic bool loggedOn(void*) {return mode==5;}\nstatic void* factory(const char* version,int*) {\n    assert(!std::strcmp(version,"SteamClient017"));\n    return mode==0 ? nullptr : &client;\n}\nint main(){\n    cv[0]=(void*)&pipe; cv[1]=(void*)&releasePipe; cv[2]=(void*)&connectUser;\n    cv[4]=(void*)&releaseUser; cv[5]=(void*)&getUser; uv[1]=(void*)&loggedOn;\n    Result absent; Run(nullptr,absent); assert(absent.stage==Stage::unavailable);\n    const Stage expected[]={Stage::factory,Stage::interface_ready,Stage::pipe_created,\n        Stage::user_connected,Stage::logon_checked,Stage::logon_checked,Stage::pipe_created};\n    for(mode=0;mode<7;++mode){\n        releaseU=releaseP=0; Result r; Run(&factory,r);\n        assert(r.stage==expected[mode]); assert(r.loggedOn==(mode==5));\n        ReleaseUser(r); ReleasePipe(r);\n        assert(releaseU==(mode>=3 && mode<=5 ? 1:0));\n        assert(releaseP==(mode>=2 ? 1:0));\n        ReleaseUser(r); ReleasePipe(r); // no double release\n        assert(releaseU==(mode>=3 && mode<=5 ? 1:0));\n        assert(releaseP==(mode>=2 ? 1:0));\n    }\n    std::puts("native-session probe: 8 cases passed (no synthetic success or borrowed handles)");\n}\n',encoding="utf-8")
+          replace_one(p, "static const char* GhImportOrdinalName(const char* dll, unsigned ord);   // §60, defined with the import resolver", '#include "gh_native_session_probe.h"\n// Diagnostic only: use a fresh real pipe and release it. The game\'s factory\n// pointer and return values are never replaced. No sign-in data is read/logged.\nstatic DWORD GhNativeProbeRunSeh(ghnative::Factory f, ghnative::Result* r)\n{\n    __try { ghnative::Run(f,*r); return 0; }\n    __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }\n}\nstatic DWORD GhNativeProbeReleaseUserSeh(ghnative::Result* r)\n{\n    __try { ghnative::ReleaseUser(*r); return 0; }\n    __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }\n}\nstatic DWORD GhNativeProbeReleasePipeSeh(ghnative::Result* r)\n{\n    __try { ghnative::ReleasePipe(*r); return 0; }\n    __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }\n}\nstatic void GhNativeProbe(FARPROC proc)\n{\n    // Only this test title, once per host launch; turn off via gh_native_probe.txt=0.\n    if (g_launcherSelectedApp != 3809440 || !GhCfgNumZ(L"gh_native_probe.txt", "GH_NATIVE_PROBE", 1)) return;\n    static LONG attempted = 0;\n    if (InterlockedExchange(&attempted,1)) return;\n    Diag("STEAM_NATIVE_PROBE begin (fresh native pipe; no substituted handles)");\n    ghnative::Result r;\n    DWORD fault = GhNativeProbeRunSeh(reinterpret_cast<ghnative::Factory>(proc),&r);\n    const char* stage = ghnative::Describe(r.stage);\n    const bool logged = r.stage == ghnative::Stage::logon_checked && r.loggedOn;\n    DWORD ufault = GhNativeProbeReleaseUserSeh(&r);\n    DWORD pfault = GhNativeProbeReleasePipeSeh(&r);\n    Diag(std::string("STEAM_NATIVE_PROBE result=") + stage +\n         " logged_on=" + (logged ? "yes" : "no") +\n         " user_released=" + (r.userReleased ? "yes" : "no") +\n         " pipe_released=" + (r.pipeReleased ? "yes" : "no") +\n         " fault=" + Hex(fault) + " cleanup_user_fault=" + Hex(ufault) +\n         " cleanup_pipe_fault=" + Hex(pfault));\n}\n' + "\nstatic const char* GhImportOrdinalName(const char* dll, unsigned ord);   // §60, defined with the import resolver")
+          replace_one(p, '    if (FARPROC f = GhSelfMapExport(mod, name)) return HIWORD(name) ? (FARPROC)GhCefWrapExport(name, (void*)f) : f;', '    if (FARPROC f = GhSelfMapExport(mod, name)) {\n        if (name && HIWORD(name) && 0 == strcmp(name,"CreateInterface") && mod &&\n            mod == GhSelfMapByName("steamclient64.dll")) {\n            GhNativeProbe(f);\n        }\n        return HIWORD(name) ? (FARPROC)GhCefWrapExport(name, (void*)f) : f;\n    }')
+          replace_one(p, "static UINT WINAPI Bed_MapVirtualKeyExA(UINT code, UINT mapType, void* /*hkl*/)", '// Direct import used by other ordinary Win32 DLLs (including Steam runtime).\n// Don\'t invent mappings when the OS cannot provide the requested layout.\nstatic UINT WINAPI Bed_MapVirtualKeyExAExact(UINT code, UINT mapType, void* hkl)\n{\n    using Ex = UINT(WINAPI*)(UINT,UINT,void*);\n    using Default = UINT(WINAPI*)(UINT,UINT);\n    using Layout = void*(WINAPI*)(DWORD);\n    static HMODULE u = GetModuleHandleA("user32.dll");\n    static Ex a = u ? (Ex)GetProcAddress(u,"MapVirtualKeyExA") : nullptr;\n    static Ex w = u ? (Ex)GetProcAddress(u,"MapVirtualKeyExW") : nullptr;\n    static Default d = u ? (Default)GetProcAddress(u,"MapVirtualKeyA") : nullptr;\n    static Layout layout = u ? (Layout)GetProcAddress(u,"GetKeyboardLayout") : nullptr;\n    static LONG once = 0;\n    if (!InterlockedExchange(&once,1)) Diag("INPUT exact MapVirtualKeyExA invoked");\n    if (a) return a(code,mapType,hkl);\n    // A/W scan-code mappings are the same; character mappings may differ.\n    if (w && mapType != 2) return w(code,mapType,hkl);\n    if (d && (!hkl || (layout && layout(0)==hkl))) return d(code,mapType);\n    return 0;\n}\n' + "\nstatic UINT WINAPI Bed_MapVirtualKeyExA(UINT code, UINT mapType, void* /*hkl*/)")
+          replace_one(p, '{"CharUpperW",         (void*)&Bed_MapVirtualKeyExA},', '{"MapVirtualKeyExA",   (void*)&Bed_MapVirtualKeyExAExact},\n        {"CharUpperW",         (void*)&Bed_MapVirtualKeyExA},')
+
           stage = Path("stage")
           stage.mkdir()
           Path("dist").mkdir()
           manifest = Path("src/host/AppxManifest.launcher.xml").read_text()
           assert 'Name="Greenhouse.Launcher"' in manifest and 'Publisher="CN=Greenhouse"' in manifest
-          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.LoginTest"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('Version="0.0.956.0"', 'Version="0.0.1009.12"').replace('Greenhouse Launcher', 'Greenhouse Login Test').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '6f88ef37-1f33-4d43-9de4-a9d1bc49ac72')
-          assert 'Version="0.0.1009.12"' in manifest
+          manifest = manifest.replace('Name="Greenhouse.Launcher"', 'Name="Greenhouse.LoginTest"').replace('CN=Greenhouse"', 'CN=GreenhouseFork"').replace('Version="0.0.956.0"', 'Version="0.0.1009.13"').replace('Greenhouse Launcher', 'Greenhouse Login Test').replace('c2d8e531-7e4b-4a29-8c3d-6b5f1e4a7d22', '6f88ef37-1f33-4d43-9de4-a9d1bc49ac72')
+          assert 'Version="0.0.1009.13"' in manifest
           (stage/"AppxManifest.xml").write_text(manifest, encoding="utf-8")
           shutil.copytree("src/host/Assets", stage/"Assets")
           shutil.copytree("corpus/themes", stage/"themes")
@@ -122,6 +133,12 @@ jobs:
           }
           if (!$h) { throw "WDK header not found" }
           "GH_WDK=$($h.DirectoryName)" >> $env:GITHUB_ENV
+      - name: Test genuine native session probe
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%I\Common7\Tools\VsDevCmd.bat" -arch=x64
+          clang-cl /std:c++20 /EHsc /MT /O2 tests/native/test_session_probe.cpp /Fe:test-session-probe.exe || exit /b 1
+          test-session-probe.exe || exit /b 1
       - name: Compile launcher
         shell: cmd
         run: |
@@ -396,7 +413,7 @@ jobs:
       - name: Generate verified Valve runtime recipe (no proprietary binaries published)
         shell: pwsh
         run: |
-          python toolchain/ghpkg.py vendor --repo dist/repo --version 1.0.0.0 --min-loader 0.0.1009.12 steam-client-runtime64.vendor.json
+          python toolchain/ghpkg.py vendor --repo dist/repo --version 1.0.0.0 --min-loader 0.0.1009.13 steam-client-runtime64.vendor.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @'
           from pathlib import Path
@@ -424,7 +441,7 @@ jobs:
         run: |
           python toolchain/ghpkg.py add --repo dist/repo --id steam-runtime --type addon --version 1.0.0.6 --name "Steam secure WebSocket" --provides steam-runtime addon.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python toolchain/ghpkg.py index --repo dist/repo --serial 2 --key "$env:RUNNER_TEMP/gh-login-test.pem"
+          python toolchain/ghpkg.py index --repo dist/repo --serial 3 --key "$env:RUNNER_TEMP/gh-login-test.pem"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python toolchain/ghpkg.py verify --repo dist/repo --inc src/loader/gh_repo_keys.inc --fetch
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -437,10 +454,12 @@ jobs:
           & $tool.FullName verify /pa dist\GreenhouseLoginTest.msix
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Remove-Item "$env:RUNNER_TEMP/gh-login-test.pem" -Force
-          git diff -- src/loader corpus/downloader corpus/addons/steam | Set-Content -Encoding utf8 dist/source-changes.patch
+          git add -N -- src/loader/gh_native_session_probe.h tests/native/test_session_probe.cpp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff -- src/loader corpus/downloader corpus/addons/steam tests/native | Set-Content -Encoding utf8 dist/source-changes.patch
           git rev-parse HEAD | Set-Content -Encoding ascii dist/source-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Greenhouse-Login-Test
+          name: Greenhouse-Login-Test-v13
           path: dist/
           if-no-files-found: error
